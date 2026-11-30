@@ -371,7 +371,10 @@ def test_sustained_burst_drains_with_overlapped_registration():
         with patch("crawler.register_new_pool", fake_register), \
              patch("utils.multicall3.multicall3_discover_event_hints", fake_multicall), \
              patch("protocols.ProtocolRegistry", RegistryStub):
-            while (not c._event_discovery_queue.empty() or c._event_discovery_seen) \
+            # MI-106-R1: completion = ALL registrations present (never
+            # queue-empty, which can leave a batch mid-registration)
+            while (not c._event_discovery_queue.empty() or c._event_discovery_seen
+                   or c.event_discovery_registrations < len(pools)) \
                     and time.monotonic() < deadline:
                 await asyncio.sleep(0.02)
             elapsed = time.monotonic() - started
@@ -389,10 +392,11 @@ def test_sustained_burst_drains_with_overlapped_registration():
     assert len(c._event_discovery_seen) == 0             # all keys released
     assert c.event_discovery_registrations == 400
     assert c.event_discovery_dropped == 0
-    # OVERLAP EVIDENCE: sequential registration would need 400×3ms = 1.2s of
-    # pure registration time alone; the measured drain must beat it clearly.
+    # OVERLAP EVIDENCE (MI-106-R1 completion-timed): sequential registration
+    # needs 400×3ms = 1.2s of pure registration time alone; the measured
+    # COMPLETION time must beat it clearly.
     assert elapsed < 400 * REGISTER_LATENCY * 0.8, (
-        f"drain took {elapsed:.3f}s — registration did not overlap"
+        f"completion took {elapsed:.3f}s — registration did not overlap"
     )
     stats = c.event_discovery_stats()
     assert stats["batches"] >= 8 and stats["batch_hints"] == 400
@@ -503,6 +507,120 @@ def test_registered_pool_not_registered_twice():
     assert calls == []                                  # no duplicate registration
     assert c2._graph.has_pool(pool)
     assert len(c2._event_discovery_seen) == 0
+
+
+# ── MI-106-R1: exactly-once finalization ─────────────────────────────────────
+
+def test_duplicate_finalization_raises_invariant_not_suppressed():
+    c = make_crawler()
+    pool = addr(30)
+    c.enqueue_event_discovery([hint(pool)])
+    batch = [c._event_discovery_queue.get_nowait()]
+    state = {"finalized": False}
+    c._finish_event_batch(batch, state=state)          # first: fine
+    assert state["finalized"] is True
+    with pytest.raises(RuntimeError):                   # second: LOUD, not swallowed
+        c._finish_event_batch(batch, state=state)
+    assert c._event_discovery_queue.unfinished_tasks == 0
+
+
+def test_task_done_valueerror_not_suppressed():
+    # accounting without the once-guard must surface the imbalance
+    c = make_crawler()
+    batch = [hint(addr(31))]
+    with pytest.raises(ValueError):
+        c._finish_event_batch(batch)                    # task_done with no matching get()
+
+
+def test_cancellation_finalizes_exactly_once():
+    c = make_crawler()
+    pools = [addr(200 + i) for i in range(5)]
+    c.enqueue_event_discovery([hint(p) for p in pools])
+
+    async def slow_register(w3, graph, cache, gc, pool_addr, dex_name, version,
+                            fee_bps, **kw):
+        await asyncio.sleep(0.5)
+        register_into_graph(graph, pool_addr)
+
+    def fake_multicall(w3, hints):
+        return [{"hint": h, "pool_address": h["pool_address"], "dex": fake_dex(),
+                 "fee": None, "token0": T0, "token1": T1} for h in hints]
+
+    async def main():
+        c.running = True
+        worker = asyncio.create_task(c._event_discovery_worker())
+        await asyncio.sleep(0.15)     # batch is mid-processing when cancelled
+        worker.cancel()
+        try:
+            await worker
+        except asyncio.CancelledError:
+            pass
+
+    with patch("crawler.register_new_pool", slow_register), \
+         patch("utils.multicall3.multicall3_discover_event_hints", fake_multicall), \
+         patch("protocols.ProtocolRegistry", RegistryStub):
+        asyncio.run(main())
+
+    # exactly one finalization: unfinished 0 (no leaked/double task_done),
+    # keys released, no swallowed duplicate-finalize RuntimeError anywhere
+    assert c._event_discovery_queue.unfinished_tasks == 0
+    assert len(c._event_discovery_seen) == 0
+    assert c._event_discovery_queue.join() is None      # join() returns cleanly
+    # exactly-once ownership: the batch REACHED the processor, so its
+    # finally-block owns finalization (reason="normal"); the worker's
+    # "cancelled" finalization applies only to drain-interrupted batches —
+    # a double finalization would have raised RuntimeError instead.
+    assert c.event_discovery_last_batch["reason"] == "normal"
+    assert c.event_discovery_last_batch["size"] == 5
+
+
+def test_stage_exception_finalizes_exactly_once():
+    c = make_crawler()
+    pool = addr(32)
+    c.enqueue_event_discovery([hint(pool)])
+
+    class ExplodingRegistry:
+        def __init__(self, w3):
+            raise RuntimeError("registry init failed")
+
+        def get(self, dex):
+            return None
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(run_batch(c, [c._event_discovery_queue.get_nowait()], **{
+            "protocols.ProtocolRegistry": ExplodingRegistry,
+        }))
+    # the processor's finally-block finalized EXACTLY ONCE despite the crash
+    assert c._event_discovery_queue.unfinished_tasks == 0
+    assert len(c._event_discovery_seen) == 0
+    assert c.event_discovery_batch_seconds >= 0.0
+    assert c.event_discovery_last_batch["size"] == 1
+    assert c.event_discovery_last_batch["registered"] == 0
+
+
+def test_batch_duration_and_last_batch_recorded_once():
+    c = make_crawler()
+    pool = addr(33)
+    c.enqueue_event_discovery([hint(pool)])
+
+    async def fake_register(w3, graph, cache, gc, pool_addr, dex_name, version,
+                            fee_bps, **kw):
+        register_into_graph(graph, pool_addr)
+
+    def fake_multicall(w3, hints):
+        return [{"hint": h, "pool_address": h["pool_address"], "dex": fake_dex(),
+                 "fee": None, "token0": T0, "token1": T1} for h in hints]
+
+    asyncio.run(run_batch(c, [c._event_discovery_queue.get_nowait()], **{
+        "crawler.register_new_pool": fake_register,
+        "utils.multicall3.multicall3_discover_event_hints": fake_multicall,
+        "protocols.ProtocolRegistry": RegistryStub,
+    }))
+    # one finalization → one batch_seconds contribution and one last_batch entry
+    assert c.event_discovery_batches == 1
+    assert c.event_discovery_batch_seconds < 1.0        # single contribution, not doubled
+    assert c.event_discovery_last_batch["registered"] == 1
+    assert c.event_discovery_last_batch["reason"] == "normal"
 
 
 # ── producer-side invariants ─────────────────────────────────────────────────

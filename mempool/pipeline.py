@@ -41,6 +41,7 @@ from config import (
     MEMPOOL_MAX_FETCHES_PER_SECOND,
     MEMPOOL_QUEUE_SIZE,
     MEMPOOL_MAX_INFLIGHT_FETCHES,
+    MEMPOOL_PENDING_SUBSCRIPTION,
 )
 
 from log import get_logger
@@ -98,6 +99,7 @@ class MempoolPipeline:
         # set, and the effective values are reported at startup.
         self._mempool_fps, self._mempool_queue_size, self._mempool_max_inflight, \
             self._mempool_config_source = resolve_mempool_settings()
+        self._mempool_pending_subscription = MEMPOOL_PENDING_SUBSCRIPTION
         self._watcher   = MempoolWatcher(
             rpc_ws_url=RPC_WS,
             w3=w3,
@@ -107,10 +109,13 @@ class MempoolPipeline:
             max_inflight_fetches=self._mempool_max_inflight,
             on_hash_callback=self.mark_seen,
             chain_id=active_chain_id,
+            pending_subscription=self._mempool_pending_subscription,
         )
         log.info(
-            "Mempool config effective: fetch_rate=%.2f/s queue_size=%d max_inflight_fetches=%d (source=%s)",
+            "Mempool config effective: fetch_rate=%.2f/s queue_size=%d max_inflight_fetches=%d "
+            "pending_subscription=%s endpoint=%s (source=%s)",
             self._mempool_fps, self._mempool_queue_size, self._mempool_max_inflight,
+            self._mempool_pending_subscription, RPC_WS,
             self._mempool_config_source,
         )
         # self._graph_client = GraphClient() # Dead dependency (Spec 5.x)
@@ -215,6 +220,7 @@ class MempoolPipeline:
             "fetch_rate_per_second": self._mempool_fps,
             "queue_size": self._mempool_queue_size,
             "max_inflight_fetches": self._mempool_max_inflight,
+            "pending_subscription": self._mempool_pending_subscription,
             "source": self._mempool_config_source,
         }
         return snap

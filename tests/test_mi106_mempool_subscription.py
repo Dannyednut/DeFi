@@ -470,7 +470,7 @@ def test_config_default_path_without_legacy_override():
 # ── Filter lifecycle (WS-A §2B) ──────────────────────────────────────────────
 
 def test_server_filter_is_router_snapshot_and_dynamic_targets_stay_local():
-    w = make_watcher()
+    w = make_watcher(rpc_ws_url="wss://eth-mainnet.g.alchemy.com/v2/KEY")
     tx_return(w)
     ws, caught = drive(w, [ack(), notification(HASH),
                            websockets.ConnectionClosed(None, None)])
@@ -493,7 +493,8 @@ def test_server_filter_is_router_snapshot_and_dynamic_targets_stay_local():
 
 def test_filter_truncation_at_documented_limit_is_recorded():
     routers = {f"0x{i:040x}" for i in range(1200)}
-    w = make_watcher(router_addresses=routers)
+    w = make_watcher(rpc_ws_url="wss://eth-mainnet.g.alchemy.com/v2/KEY",
+                     router_addresses=routers)
     ws, caught = drive(w, [ack(), websockets.ConnectionClosed(None, None)])
     assert caught is None
     to_filter = ws.sent[0]["params"][1]["toAddress"]
@@ -502,15 +503,104 @@ def test_filter_truncation_at_documented_limit_is_recorded():
     assert w.stats["filter_addresses"] == 1000
 
 
-def test_unsupported_chain_falls_back_to_standard_subscription():
-    from mempool.providers import subscription_for
-    # Arbitrum (42161) is NOT in the documented filtered set → standard sub
-    assert subscription_for(42161) == "newPendingTransactions"
-    assert subscription_for(10) == "newPendingTransactions"
-    # documented chains keep the filtered subscription
-    assert subscription_for(1) == "alchemy_pendingTransactions"
-    assert subscription_for(11155111) == "alchemy_pendingTransactions"
-    assert subscription_for(137) == "alchemy_pendingTransactions"
+def test_provider_decision_table():
+    # MI-106-R1: the method follows the EFFECTIVE endpoint's provider, not the
+    # chain id alone. The repository's default Ethereum endpoint is dRPC.
+    import config as cfg
+    from mempool.providers import (
+        provider_for_url, subscription_for, build_subscription_params,
+        ALCHEMY_PENDING_SUBSCRIPTION, DRPC_PENDING_SUBSCRIPTION,
+        STANDARD_PENDING_SUBSCRIPTION,
+    )
+
+    assert cfg.get_ws_url(1) == "wss://ethereum.drpc.org"
+    assert provider_for_url(cfg.RPC_WS) == "drpc"
+
+    # dRPC default Ethereum endpoint: never a provider-specific Alchemy method
+    method, params, decision = build_subscription_params(
+        1, {ROUTER}, url=cfg.RPC_WS)
+    assert method == DRPC_PENDING_SUBSCRIPTION
+    assert method != ALCHEMY_PENDING_SUBSCRIPTION
+    assert params == [DRPC_PENDING_SUBSCRIPTION]     # NO speculative filter object
+    assert decision["provider"] == "drpc"
+    assert decision["filter_attached"] is False
+
+    # Alchemy endpoint on a documented chain: filtered subscription + filter
+    method, params, decision = build_subscription_params(
+        1, {ROUTER}, url="wss://eth-mainnet.g.alchemy.com/v2/KEY")
+    assert method == ALCHEMY_PENDING_SUBSCRIPTION
+    assert params[1] == {"toAddress": [ROUTER], "hashesOnly": False}
+    assert decision["filter_attached"] is True
+
+    # Alchemy endpoint on a chain OUTSIDE the documented set: standard method
+    assert subscription_for(42161, "wss://arb-mainnet.g.alchemy.com/v2/KEY") == \
+        STANDARD_PENDING_SUBSCRIPTION
+    assert subscription_for(10, "wss://opt-mainnet.g.alchemy.com/v2/KEY") == \
+        STANDARD_PENDING_SUBSCRIPTION
+    # documented chains keep the filtered subscription on Alchemy
+    for cid in (1, 11155111, 137):
+        assert subscription_for(cid, "wss://eth-mainnet.g.alchemy.com/v2/KEY") == \
+            ALCHEMY_PENDING_SUBSCRIPTION
+
+    # Unknown provider: deliberately selected STANDARD method, no speculative
+    # provider-specific method, no filter
+    method, params, decision = build_subscription_params(1, {ROUTER}, url="wss://node.example/ws")
+    assert method == STANDARD_PENDING_SUBSCRIPTION
+    assert params == [STANDARD_PENDING_SUBSCRIPTION]
+    assert decision["provider"] == "unknown"
+    assert "documented-support decision" in decision["reason"]
+
+    # no URL at all (cannot identify a provider): standard, fail-safe
+    assert subscription_for(1) == STANDARD_PENDING_SUBSCRIPTION
+    assert provider_for_url(None) == "unknown"
+
+
+def test_explicit_endpoint_override_selects_the_method():
+    from mempool.providers import build_subscription_params, VALID_SUBSCRIPTION_METHODS
+    # operator override wins over provider detection for that endpoint
+    method, params, decision = build_subscription_params(
+        1, {ROUTER}, url="wss://ethereum.drpc.org",
+        override="alchemy_pendingTransactions")
+    assert method == "alchemy_pendingTransactions"
+    assert params[1] == {"toAddress": [ROUTER], "hashesOnly": False}
+    assert decision["override_used"] is True
+
+    method, _, decision = build_subscription_params(
+        1, {ROUTER}, url="wss://eth-mainnet.g.alchemy.com/v2/KEY",
+        override="newPendingTransactions")
+    assert method == "newPendingTransactions"
+    assert decision["override_used"] is True
+
+    # invalid override fails closed
+    import pytest
+    with pytest.raises(ValueError):
+        build_subscription_params(1, {ROUTER}, url="wss://ethereum.drpc.org",
+                                  override="bogus_pendingTransactions")
+    with pytest.raises(ValueError):
+        __import__("mempool.watcher", fromlist=["MempoolWatcher"]).MempoolWatcher(
+            "wss://ethereum.drpc.org", MagicMock(), {ROUTER}, chain_id=1,
+            pending_subscription="bogus_pendingTransactions")
+    assert VALID_SUBSCRIPTION_METHODS == {
+        "newPendingTransactions", "alchemy_pendingTransactions",
+        "drpc_pendingTransactions",
+    }
+
+
+def test_drpc_endpoint_watcher_never_sends_alchemy_method():
+    # full offline handshake against a dRPC-style endpoint: the subscribe
+    # frame carries drpc_pendingTransactions with no filter object, and a full
+    # transaction-object notification is accepted and queued without a fetch
+    w = make_watcher(rpc_ws_url="wss://ethereum.drpc.org")
+    ws, caught = drive(w, [ack(), notification(tx_dict()),
+                           websockets.ConnectionClosed(None, None)])
+    assert caught is None
+    assert w._ws_state == WS_SUBSCRIBED
+    assert ws.sent[0]["params"][0] == "drpc_pendingTransactions"
+    assert len(ws.sent[0]["params"]) == 1            # no filter object
+    assert "alchemy" not in ws.sent[0]["params"][0]
+    assert w.stats["subscription_provider"] == "drpc"
+    assert w.stats["fetches_attempted"] == 0         # full-object notification
+    assert w.stats["transactions_queued"] == 1
 
 
 def test_status_snapshot_distinguishes_stages():

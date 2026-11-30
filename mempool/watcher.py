@@ -46,7 +46,11 @@ from typing import Optional, TYPE_CHECKING
 import websockets
 from config import CHAIN_ID
 from mempool.dedup import TxDeduper
-from mempool.providers import build_subscription_params, ALCHEMY_FILTER_ADDRESS_LIMIT
+from mempool.providers import (
+    build_subscription_params,
+    VALID_SUBSCRIPTION_METHODS,
+    ALCHEMY_FILTER_ADDRESS_LIMIT,
+)
 
 def _normalise_tx(tx) -> dict:
     """Convert web3 AttributeDict with HexBytes values to a plain str dict."""
@@ -109,6 +113,7 @@ class MempoolWatcher:
         max_inflight_fetches: int = 100,
         ack_timeout: float = 15.0,
         backoff_base: float = 3.0,
+        pending_subscription: str = "auto",
     ):
         self._url              = rpc_ws_url
         self._w3               = w3
@@ -133,6 +138,16 @@ class MempoolWatcher:
         self._backoff_base      = max(0.05, float(backoff_base))
         self._request_id        = 0             # monotonic JSON-RPC request ids
         self._keepalive_id      = None          # id of the in-flight keepalive request
+        # MI-106-R1 WS-A: explicit pending-subscription override for the
+        # EFFECTIVE endpoint ("auto" → provider-aware selection). Fail closed
+        # on an unknown method name — never guess on the wire.
+        if pending_subscription != "auto" and pending_subscription not in VALID_SUBSCRIPTION_METHODS:
+            raise ValueError(
+                f"pending_subscription={pending_subscription!r} is not a valid method "
+                f"{sorted(VALID_SUBSCRIPTION_METHODS)}"
+            )
+        self._pending_subscription = pending_subscription
+        self._subscription_decision: dict = {}
 
         # CU / rate tracking
         self._hashes_received  = 0      # notifications carrying a hash/tx payload
@@ -201,6 +216,8 @@ class MempoolWatcher:
             "subscription_failures": self._subscription_failures,
             "subscription_error": self._subscription_error,
             "subscription_id":   self._subscription_id,
+            "subscription_provider": self._subscription_decision.get("provider"),
+            "subscription_decision": dict(self._subscription_decision),
             "filter_addresses":  self._subscription_filter_size,
             "filter_truncated":  self._filter_truncated,
             "targets_dynamic_added": self._targets_dynamic_added,
@@ -300,9 +317,20 @@ class MempoolWatcher:
         ) as ws:
             # Server-side filter: the configured ROUTER set, snapshotted once
             # per subscription (provider docs: no post-subscribe modification).
-            subscription, params = build_subscription_params(self._chain_id, self._routers)
+            # MI-106-R1: the METHOD is selected from the EFFECTIVE endpoint's
+            # provider (URL), not from the chain id alone.
+            subscription, params, decision = build_subscription_params(
+                self._chain_id, self._routers,
+                url=self._url, override=self._pending_subscription,
+            )
             filter_obj = params[1] if len(params) > 1 else None
             self._subscription = subscription
+            self._subscription_decision = decision
+            log.info(
+                "Pending subscription selection: provider=%s method=%s filter=%s "
+                "(%s)", decision["provider"], subscription,
+                decision["filter_addresses"], decision["reason"],
+            )
             if filter_obj:
                 self._subscription_filter_size = len(filter_obj.get("toAddress") or [])
                 configured = len({a.lower() for a in self._routers if a})

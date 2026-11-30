@@ -258,9 +258,19 @@ class PoolCrawler:
         }
 
     async def _event_discovery_worker(self) -> None:
-        """Low-priority discovery consumer with batched on-chain verification."""
+        """Low-priority discovery consumer with batched on-chain verification.
+
+        MI-106-R1 WS-B: finalization is EXACTLY ONCE per drained batch. The
+        worker creates a per-batch finalization state and passes it into
+        `_process_event_batch`, whose finally-block is the SOLE owner of
+        `_finish_event_batch` for batches that reached processing. The worker
+        only finalizes here when the batch never reached the processor
+        (interrupted during the drain loop). `_finish_event_batch` refuses a
+        second finalization with a RuntimeError — a duplicate-finalization
+        invariant violation is never suppressed."""
         while self.running:
             batch = []
+            state = {"finalized": False}
             try:
                 try:
                     batch.append(self._event_discovery_queue.get_nowait())
@@ -279,19 +289,26 @@ class PoolCrawler:
                         await asyncio.sleep(0)
                         break
 
-                await self._process_event_batch(batch)
+                await self._process_event_batch(batch, state=state)
             except asyncio.CancelledError:
                 # DSS-WO-MI-106 WS-B: cancellation releases every claimed
                 # in-flight key and completes the queue bookkeeping — a
-                # shutdown must not leave items unaccounted for.
-                self._finish_event_batch(batch, reason="cancelled")
+                # shutdown must not leave items unaccounted for. Exactly-once:
+                # if the processor was entered, its finally-block already
+                # finalized this batch (state guard); only an interruption
+                # BEFORE the processor ran finalizes here.
+                if not state.get("finalized"):
+                    self._finish_event_batch(batch, state=state, reason="cancelled")
                 return
             except Exception as exc:
                 log.debug("Event discovery batch crashed: %s", exc)
                 self.event_discovery_batch_errors += 1
-                self._finish_event_batch(batch, reason="crashed")
+                if not state.get("finalized"):
+                    # crash during the drain loop (before the processor ran):
+                    # the worker owns finalization for that case
+                    self._finish_event_batch(batch, state=state, reason="crashed")
 
-    async def _process_event_batch(self, batch: list[dict]) -> None:
+    async def _process_event_batch(self, batch: list[dict], *, state: dict | None = None) -> None:
         """Verify and register ONE drained batch of hints.
 
         DSS-WO-MI-106 WS-B: every outcome path releases the claimed in-flight
@@ -300,7 +317,11 @@ class PoolCrawler:
         nothing, verification failures, per-candidate registration exceptions
         (isolated so ONE bad pool no longer discards the whole batch), and
         unexpected crashes. Registrations inside a batch run concurrently
-        (bounded by register_new_pool's existing registration semaphore)."""
+        (bounded by register_new_pool's existing registration semaphore).
+        MI-106-R1: this method's finally-block is the SOLE finalizer for
+        batches that reach it; `state` carries the exactly-once guard."""
+        if state is None:
+            state = {"finalized": False}
         started = time.monotonic()
         claimed: list[tuple[str, str]] = []
         seen_keys: set[tuple[str, str]] = set()
@@ -547,7 +568,7 @@ class PoolCrawler:
 
         finally:
             self._finish_event_batch(
-                batch, terminal=terminal, registered_keys=registered_keys,
+                batch, state=state, terminal=terminal, registered_keys=registered_keys,
                 seen_keys=seen_keys, started=started,
             )
 
@@ -561,6 +582,7 @@ class PoolCrawler:
         self,
         batch: list[dict],
         *,
+        state: dict | None = None,
         terminal=None,
         registered_keys=None,
         seen_keys=None,
@@ -569,7 +591,19 @@ class PoolCrawler:
     ) -> None:
         """Single accounting path for EVERY batch outcome (normal, crash,
         cancellation): release any claimed key that did not reach a terminal
-        disposition and call task_done() exactly once per dequeued item."""
+        disposition and call task_done() exactly once per dequeued item.
+
+        MI-106-R1 WS-B: `state` makes finalization EXACTLY ONCE — a second
+        call for the same batch raises RuntimeError instead of being
+        suppressed, and a double task_done() ValueError is never swallowed."""
+        if state is None:
+            state = {"finalized": False}
+        if state.get("finalized"):
+            raise RuntimeError(
+                "event-discovery batch finalized twice — accounting invariant violated "
+                f"(reason={reason}, size={len(batch)})"
+            )
+        state["finalized"] = True
         if terminal is None:
             terminal = set()
         if registered_keys is None:
@@ -589,10 +623,9 @@ class PoolCrawler:
             # set bounded (the old code kept them forever).
             self._release_event_key(key, registered=True)
         for _ in batch:
-            try:
-                self._event_discovery_queue.task_done()
-            except ValueError:
-                pass
+            # Exactly-once accounting: a stale ValueError here means the
+            # caller double-finalized — surface it, never suppress it.
+            self._event_discovery_queue.task_done()
         duration = time.monotonic() - started if started is not None else 0.0
         self.event_discovery_batch_seconds += duration
         self.event_discovery_last_batch = {

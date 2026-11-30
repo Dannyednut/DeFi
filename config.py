@@ -968,6 +968,12 @@ MAX_CONCURRENT_REQUESTS = int(os.getenv("MAX_CONCURRENT_REQUESTS", "50"))
 MEMPOOL_MAX_FETCHES_PER_SECOND = float(os.getenv("MEMPOOL_MAX_FPS", "5.0"))
 MEMPOOL_QUEUE_SIZE = int(os.getenv("MEMPOOL_QUEUE_SIZE", "500"))
 MEMPOOL_MAX_INFLIGHT_FETCHES = int(os.getenv("MEMPOOL_MAX_INFLIGHT_FETCHES", "100"))
+# MI-106-R1: explicit pending-subscription method override for the EFFECTIVE
+# websocket endpoint. "auto" (default) derives the method from the endpoint's
+# provider; any other value must be one of
+# mempool.providers.VALID_SUBSCRIPTION_METHODS and is used verbatim for that
+# endpoint (invalid values fail closed at watcher construction).
+MEMPOOL_PENDING_SUBSCRIPTION = os.getenv("MEMPOOL_PENDING_SUBSCRIPTION", "auto")
 
 # Price oracle settings
 PRICE_CACHE_TTL = float(os.getenv("PRICE_CACHE_TTL", "60.0"))

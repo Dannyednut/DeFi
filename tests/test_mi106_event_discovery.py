@@ -7,6 +7,7 @@ state — never only log messages. No live RPC, no network.
 from __future__ import annotations
 
 import asyncio
+import logging
 import queue as queue_mod
 import sys
 import time
@@ -20,7 +21,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from config import get_chain
-from crawler import PoolCrawler
+from crawler import PoolCrawler, EventBatchAccountingError
 from graph import TokenGraph, PoolEdge
 
 T0, T1 = "0x" + "aa" * 20, "0x" + "bb" * 20
@@ -525,10 +526,11 @@ def test_duplicate_finalization_raises_invariant_not_suppressed():
 
 
 def test_task_done_valueerror_not_suppressed():
-    # accounting without the once-guard must surface the imbalance
+    # accounting without the once-guard must surface the imbalance — MI-106-R2
+    # wraps the queue's ValueError in the explicit invariant error
     c = make_crawler()
     batch = [hint(addr(31))]
-    with pytest.raises(ValueError):
+    with pytest.raises(EventBatchAccountingError, match="task_done"):
         c._finish_event_batch(batch)                    # task_done with no matching get()
 
 
@@ -567,10 +569,10 @@ def test_cancellation_finalizes_exactly_once():
     assert len(c._event_discovery_seen) == 0
     assert c._event_discovery_queue.join() is None      # join() returns cleanly
     # exactly-once ownership: the batch REACHED the processor, so its
-    # finally-block owns finalization (reason="normal"); the worker's
-    # "cancelled" finalization applies only to drain-interrupted batches —
-    # a double finalization would have raised RuntimeError instead.
-    assert c.event_discovery_last_batch["reason"] == "normal"
+    # finally-block owns finalization; MI-106-R2 requires the ACTUAL outcome
+    # to be recorded — cancellation during processing → reason="cancelled"
+    # (a double finalization would have raised EventBatchAccountingError).
+    assert c.event_discovery_last_batch["reason"] == "cancelled"
     assert c.event_discovery_last_batch["size"] == 5
 
 
@@ -596,6 +598,7 @@ def test_stage_exception_finalizes_exactly_once():
     assert c.event_discovery_batch_seconds >= 0.0
     assert c.event_discovery_last_batch["size"] == 1
     assert c.event_discovery_last_batch["registered"] == 0
+    assert c.event_discovery_last_batch["reason"] == "crashed"
 
 
 def test_batch_duration_and_last_batch_recorded_once():
@@ -620,6 +623,156 @@ def test_batch_duration_and_last_batch_recorded_once():
     assert c.event_discovery_batches == 1
     assert c.event_discovery_batch_seconds < 1.0        # single contribution, not doubled
     assert c.event_discovery_last_batch["registered"] == 1
+    assert c.event_discovery_last_batch["reason"] == "normal"
+
+
+# ── MI-106-R2: fail-loud accounting invariants through the worker ────────────
+
+async def _wait_worker(c, done, timeout=5.0):
+    """Await (inside the running loop) until `done()` holds or timeout."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and not done():
+        await asyncio.sleep(0.02)
+
+
+def test_worker_duplicate_finalization_not_swallowed(caplog):
+    """The duplicate-finalization invariant, triggered through the WORKER,
+    must escape the worker's ordinary recovery handler and be logged as an
+    error — the worker stops instead of continuing."""
+    c = make_crawler()
+    c.enqueue_event_discovery([hint(addr(40))])
+    real = PoolCrawler._process_event_batch
+
+    async def double_finalize(self, batch, *, state=None):
+        if state is None:
+            state = {"finalized": False}
+        state["finalized"] = True                 # simulate an earlier finalization
+        await real(self, batch, state=state)      # processor's finally → guard fires
+
+    async def main():
+        c.running = True
+        worker = asyncio.create_task(c._event_discovery_worker())
+        for _ in range(200):
+            if worker.done():
+                break
+            await asyncio.sleep(0.02)
+        assert worker.done(), "worker must STOP on an accounting invariant failure"
+        with pytest.raises(EventBatchAccountingError):
+            await worker
+
+    with caplog.at_level(logging.ERROR, logger="crawler"), \
+         patch.object(PoolCrawler, "_process_event_batch", double_finalize), \
+         patch("protocols.ProtocolRegistry", RegistryStub):
+        asyncio.run(main())
+    assert any(rec.levelno == logging.ERROR and "accounting invariant" in rec.getMessage()
+               for rec in caplog.records), "invariant failure must be logged as ERROR"
+    # guard fired BEFORE any side effect: nothing silently fixed, nothing retried
+    assert c._event_discovery_queue.unfinished_tasks == 1
+    assert c.event_discovery_last_batch == {}
+
+
+def test_worker_task_done_imbalance_not_swallowed(caplog):
+    """A task_done() accounting failure triggered through the WORKER must
+    escape as the explicit invariant error, logged at ERROR level."""
+    c = make_crawler()
+    c.enqueue_event_discovery([hint(addr(41))])
+
+    async def fake_register(w3, graph, cache, gc, pool_addr, dex_name, version,
+                            fee_bps, **kw):
+        register_into_graph(graph, pool_addr)
+
+    def fake_multicall(w3, hints):
+        return [{"hint": h, "pool_address": h["pool_address"], "dex": fake_dex(),
+                 "fee": None, "token0": T0, "token1": T1} for h in hints]
+
+    real_task_done = c._event_discovery_queue.task_done
+
+    def imbalanced_task_done():
+        real_task_done()          # the one legitimate call...
+        real_task_done()          # ...plus a duplicate → queue raises ValueError
+
+    async def main():
+        c.running = True
+        worker = asyncio.create_task(c._event_discovery_worker())
+        for _ in range(200):
+            if worker.done():
+                break
+            await asyncio.sleep(0.02)
+        assert worker.done(), "worker must STOP on a task_done accounting failure"
+        with pytest.raises(EventBatchAccountingError):
+            await worker
+
+    with caplog.at_level(logging.ERROR, logger="crawler"), \
+         patch("crawler.register_new_pool", fake_register), \
+         patch("utils.multicall3.multicall3_discover_event_hints", fake_multicall), \
+         patch("protocols.ProtocolRegistry", RegistryStub), \
+         patch.object(c._event_discovery_queue, "task_done", imbalanced_task_done):
+        asyncio.run(main())
+    assert any(rec.levelno == logging.ERROR and "task_done" in rec.getMessage()
+               for rec in caplog.records), "imbalance must be logged as ERROR"
+
+
+def test_worker_ordinary_exception_remains_recoverable(caplog):
+    """An ORDINARY processing exception must keep its debug-and-continue
+    recovery: the worker finalizes the failed batch, counts the error, and
+    processes the NEXT batch — it must not become accounting-fatal."""
+    c = make_crawler()
+
+    class ExplodingRegistryOnce:
+        calls = 0
+
+        def __init__(self, w3):
+            ExplodingRegistryOnce.calls += 1
+            if ExplodingRegistryOnce.calls == 1:
+                raise RuntimeError("ordinary registry failure (batch 1)")
+
+        def get(self, dex):
+            return AdapterStub(True)   # batch 2 goes through the batched path
+
+    async def fake_register(w3, graph, cache, gc, pool_addr, dex_name, version,
+                            fee_bps, **kw):
+        register_into_graph(graph, pool_addr)
+
+    def fake_multicall(w3, hints):
+        return [{"hint": h, "pool_address": h["pool_address"], "dex": fake_dex(),
+                 "fee": None, "token0": T0, "token1": T1} for h in hints]
+
+    async def main():
+        c.running = True
+        worker = asyncio.create_task(c._event_discovery_worker())
+        c.enqueue_event_discovery([hint(addr(42))])          # batch 1: ordinary crash
+        await _wait_worker(c,
+                          lambda: c.event_discovery_batches == 1
+                          and c._event_discovery_queue.empty()
+                          and not c._event_discovery_seen)
+        assert not worker.done(), "worker must survive an ordinary exception"
+        assert c.event_discovery_batch_errors == 1
+        assert c._event_discovery_queue.unfinished_tasks == 0
+        assert c.event_discovery_last_batch["reason"] == "crashed"
+        c.enqueue_event_discovery([hint(addr(43))])          # batch 2: recovers
+        await _wait_worker(c,
+                          lambda: c.event_discovery_batches == 2
+                          and c.event_discovery_registrations == 2
+                          and c.event_discovery_last_batch.get("reason") == "normal")
+        c.running = False
+        worker.cancel()
+        try:
+            await worker
+        except asyncio.CancelledError:
+            pass
+
+    with patch("crawler.register_new_pool", fake_register), \
+         patch("utils.multicall3.multicall3_discover_event_hints", fake_multicall), \
+         patch("protocols.ProtocolRegistry", ExplodingRegistryOnce):
+        asyncio.run(main())
+    assert c.event_discovery_batches == 2                    # worker CONTINUED
+    # batch 1 registered its hint (generic stage) BEFORE the specialized
+    # stage raised the ordinary failure; batch 2 registered its own
+    assert c.event_discovery_registrations == 2
+    assert c.event_discovery_processed == 2
+    assert c.event_discovery_batch_errors == 1               # exactly one ordinary crash
+    assert c._event_discovery_queue.unfinished_tasks == 0
+    assert c._event_discovery_queue.join() is None
     assert c.event_discovery_last_batch["reason"] == "normal"
 
 

@@ -34,6 +34,17 @@ from log import get_logger
 log = get_logger("crawler")
 
 
+class EventBatchAccountingError(RuntimeError):
+    """Event-discovery batch accounting invariant violation — duplicate
+    finalization of one batch, or a task_done() imbalance against the queue.
+
+    DSS-WO-MI-106-R2 WS-B: this is NOT an ordinary processing failure. The
+    worker logs it at ERROR level and lets it escape its ordinary recovery
+    handler (the worker stops rather than continue as though the batch had
+    been accounted for), and finalization is never retried after a partial
+    execution."""
+
+
 class PoolCrawler:
     """
     Background pool crawler with V2/V3 workers.
@@ -266,8 +277,17 @@ class PoolCrawler:
         `_finish_event_batch` for batches that reached processing. The worker
         only finalizes here when the batch never reached the processor
         (interrupted during the drain loop). `_finish_event_batch` refuses a
-        second finalization with a RuntimeError — a duplicate-finalization
-        invariant violation is never suppressed."""
+        second finalization — a duplicate-finalization invariant violation is
+        never suppressed.
+
+        MI-106-R2 WS-B: an accounting invariant failure
+        (EventBatchAccountingError — duplicate finalization or task_done()
+        imbalance) is logged at ERROR level and ESCAPES the worker's ordinary
+        recovery handler: the worker stops instead of continuing as though the
+        batch was successfully accounted for. Ordinary candidate, verification
+        and registration failures keep their existing debug-and-continue
+        recovery, and finalization is never retried after a partial
+        execution."""
         while self.running:
             batch = []
             state = {"finalized": False}
@@ -298,15 +318,42 @@ class PoolCrawler:
                 # finalized this batch (state guard); only an interruption
                 # BEFORE the processor ran finalizes here.
                 if not state.get("finalized"):
-                    self._finish_event_batch(batch, state=state, reason="cancelled")
+                    self._finalize_worker_batch(batch, state, "cancelled")
                 return
+            except EventBatchAccountingError as exc:
+                # MI-106-R2 WS-B: an accounting invariant violation is NOT an
+                # ordinary processing failure — log it as an error and let it
+                # escape; the worker must not continue as though the batch was
+                # successfully accounted for. No retry of finalization.
+                log.error(
+                    "Event-discovery accounting invariant violated — worker "
+                    "stopping (batch_size=%d): %s", len(batch), exc,
+                )
+                raise
             except Exception as exc:
                 log.debug("Event discovery batch crashed: %s", exc)
                 self.event_discovery_batch_errors += 1
                 if not state.get("finalized"):
                     # crash during the drain loop (before the processor ran):
-                    # the worker owns finalization for that case
-                    self._finish_event_batch(batch, state=state, reason="crashed")
+                    # the worker owns finalization for that case; an invariant
+                    # failure raised HERE is still fail-loud — it escapes this
+                    # ordinary recovery handler via _finalize_worker_batch.
+                    self._finalize_worker_batch(batch, state, "crashed")
+
+    def _finalize_worker_batch(self, batch: list[dict], state: dict, reason: str) -> None:
+        """Worker-side finalization for batches that never reached the
+        processor. MI-106-R2 WS-B: an accounting invariant failure raised by
+        the finalizer is logged at ERROR level and re-raised — it must not be
+        absorbed by the caller's ordinary recovery path, and finalization is
+        never retried after it partially executed."""
+        try:
+            self._finish_event_batch(batch, state=state, reason=reason)
+        except EventBatchAccountingError as exc:
+            log.error(
+                "Event-discovery accounting invariant violated during worker "
+                "finalization (reason=%s, batch_size=%d): %s", reason, len(batch), exc,
+            )
+            raise
 
     async def _process_event_batch(self, batch: list[dict], *, state: dict | None = None) -> None:
         """Verify and register ONE drained batch of hints.
@@ -319,7 +366,11 @@ class PoolCrawler:
         unexpected crashes. Registrations inside a batch run concurrently
         (bounded by register_new_pool's existing registration semaphore).
         MI-106-R1: this method's finally-block is the SOLE finalizer for
-        batches that reach it; `state` carries the exactly-once guard."""
+        batches that reach it; `state` carries the exactly-once guard.
+        MI-106-R2: the finalization reason records the ACTUAL batch outcome —
+        "normal" completion, "cancelled" on cancellation during processing,
+        "crashed" on an unexpected processing exception — while remaining
+        exactly-once with retryable-key release and one task_done() per item."""
         if state is None:
             state = {"finalized": False}
         started = time.monotonic()
@@ -336,6 +387,7 @@ class PoolCrawler:
         self.event_discovery_generic_hints += len(generic)
         terminal: set[tuple[str, str]] = set()   # keys fully dispositioned
         registered_keys: set[tuple[str, str]] = set()
+        outcome = "normal"   # MI-106-R2: actual outcome recorded by the finalizer
 
         try:
             # ── Generic V2/V3 hints: batch-verify via Multicall3 ────────────
@@ -566,10 +618,20 @@ class PoolCrawler:
                     log.debug("Event discovery failed pool=%s: %s", key[1][:10], exc)
                     self.event_discovery_verification_failures += 1
 
+        except asyncio.CancelledError:
+            # MI-106-R2: record the actual outcome, then let the finally-block
+            # finalize exactly once before the cancellation propagates.
+            outcome = "cancelled"
+            raise
+        except Exception:
+            # MI-106-R2: unexpected processing exception — the finalizer must
+            # record "crashed" rather than the default "normal".
+            outcome = "crashed"
+            raise
         finally:
             self._finish_event_batch(
                 batch, state=state, terminal=terminal, registered_keys=registered_keys,
-                seen_keys=seen_keys, started=started,
+                seen_keys=seen_keys, started=started, reason=outcome,
             )
 
     @staticmethod
@@ -594,12 +656,17 @@ class PoolCrawler:
         disposition and call task_done() exactly once per dequeued item.
 
         MI-106-R1 WS-B: `state` makes finalization EXACTLY ONCE — a second
-        call for the same batch raises RuntimeError instead of being
-        suppressed, and a double task_done() ValueError is never swallowed."""
+        call for the same batch raises EventBatchAccountingError instead of
+        being suppressed, and a double task_done() ValueError is never
+        swallowed. MI-106-R2 WS-B: invariant failures raise the explicit
+        EventBatchAccountingError (logged as an error and allowed to escape
+        the worker's ordinary recovery handler); finalization is never
+        retried after it partially executed (the state is marked finalized
+        before any side effect that can fail)."""
         if state is None:
             state = {"finalized": False}
         if state.get("finalized"):
-            raise RuntimeError(
+            raise EventBatchAccountingError(
                 "event-discovery batch finalized twice — accounting invariant violated "
                 f"(reason={reason}, size={len(batch)})"
             )
@@ -624,18 +691,29 @@ class PoolCrawler:
             self._release_event_key(key, registered=True)
         for _ in batch:
             # Exactly-once accounting: a stale ValueError here means the
-            # caller double-finalized — surface it, never suppress it.
-            self._event_discovery_queue.task_done()
+            # caller double-finalized — surface it as the explicit accounting
+            # invariant failure, never suppress it (MI-106-R2 WS-B).
+            try:
+                self._event_discovery_queue.task_done()
+            except ValueError as exc:
+                raise EventBatchAccountingError(
+                    "task_done() accounting imbalance for event-discovery batch "
+                    f"(size={len(batch)}, reason={reason})"
+                ) from exc
         duration = time.monotonic() - started if started is not None else 0.0
-        self.event_discovery_batch_seconds += duration
-        self.event_discovery_last_batch = {
-            "size": len(batch),
-            "seconds": round(duration, 3),
-            "registered": len(registered_keys),
-            "reason": reason,
-            "queue_depth": self._event_discovery_queue.qsize(),
-        }
+        # MI-106-R2 WS-B: only a batch that actually held dequeued items
+        # records outcome statistics — an empty finalization (e.g. the worker
+        # cancelled while idle) has nothing to account for and must not
+        # clobber the previous real batch's recorded outcome.
         if batch:
+            self.event_discovery_batch_seconds += duration
+            self.event_discovery_last_batch = {
+                "size": len(batch),
+                "seconds": round(duration, 3),
+                "registered": len(registered_keys),
+                "reason": reason,
+                "queue_depth": self._event_discovery_queue.qsize(),
+            }
             log.debug(
                 "Event discovery batch: size=%d registered=%d released_retry=%d "
                 "in_flight=%d depth=%d oldest=%.1fs took=%.3fs",

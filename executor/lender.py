@@ -103,6 +103,81 @@ def get_balancer_vault(chain_id: int) -> str | None:
     return BALANCER_VAULTS.get(chain_id)
 
 
+# Minimal Vault ABI for the flash-loan fee read (DSS-WO-ENG-018 WS-C).
+_BALANCER_VAULT_FEE_ABI = [
+    {
+        "name": "flashLoanFeePercentage",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"name": "", "type": "uint256"}],
+    }
+]
+
+
+def balancer_flash_loan_fee(w3: Web3, chain_id: int) -> "Fraction | None":
+    """Current Balancer V2 flash-loan fee percentage, or None when it cannot
+    be established.
+
+    DSS-WO-ENG-018 WS-C: Exec.sol repays ``amounts[0] + feeAmounts[0]`` on
+    the Balancer path, while the mode-0 ``yieldOut()`` quote does NOT deduct
+    that fee — so canonical economics must add ``amountIn × feePercentage``
+    exactly once for mode-0 candidates. The fee is governor-settable, so it
+    is read live from the Vault; when the read fails the fee is UNRESOLVED
+    (``None``) and economics fail closed — a candidate is never marked
+    economically executable on an ASSUMED zero fee.
+    """
+    from fractions import Fraction
+    vault = BALANCER_VAULTS.get(int(chain_id))
+    if not vault:
+        return None
+    try:
+        contract = w3.eth.contract(
+            address=Web3.to_checksum_address(vault),
+            abi=_BALANCER_VAULT_FEE_ABI,
+        )
+        raw = int(contract.functions.flashLoanFeePercentage().call())
+        if raw < 0:
+            return None
+        return Fraction(raw, 1e18)
+    except Exception as e:
+        log.debug(f"Balancer flash-loan fee lookup failed: {e}")
+        return None
+
+
+def verify_lender_mode(
+    w3: Web3,
+    chain_id: int,
+    token_in: str,
+    amount_needed: int,
+    mode: int,
+) -> bool:
+    """Verify the VALIDATED lender mode is still executable for this amount.
+
+    DSS-WO-ENG-018 WS-B: the mode used for validation is the mode used for
+    economics, adversarial simulation and construction. If execution-relevant
+    state changed (mode 0: the Balancer Vault no longer holds enough of the
+    borrow token), this returns False and the executor must FAIL CLOSED —
+    never silently substitute the other, unvalidated mode.
+    """
+    token_in = Web3.to_checksum_address(token_in)
+    if int(mode) == 1:
+        # Pool flash swap: no external liquidity precondition — the first
+        # route pool lends from its own reserves.
+        return True
+    if int(mode) != 0:
+        return False
+    balancer_vault = BALANCER_VAULTS.get(int(chain_id))
+    if not balancer_vault:
+        return False
+    try:
+        available = _get_token_balance(w3, token_in, balancer_vault)
+        return available >= max(0, int(amount_needed))
+    except Exception as e:
+        log.debug(f"Lender-mode feasibility check failed: {e}")
+        return False
+
+
 def _get_token_balance(w3: Web3, token: str, holder: str) -> int:
     """Return ERC20 balance of `holder` for `token`."""
     contract = w3.eth.contract(

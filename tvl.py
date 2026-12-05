@@ -177,6 +177,25 @@ def token_decimals(addr: str) -> int:
     return 18
 
 
+def token_decimals_or_none(addr: str) -> int | None:
+    """Decimals with an explicit UNKNOWN result — never an assumed value.
+
+    DSS-WO-ENG-018 WS-D: ``token_decimals`` silently returns 18 when nothing
+    is known about a token. Economics that convert token base units must not
+    consume that assumption as evidence: callers that cannot tolerate an
+    invented decimal count use this accessor and treat ``None`` as
+    "economics unresolved" (fail closed) instead of a silent 18.
+    """
+    addr_lower = addr.lower()
+    if addr_lower in _DECIMALS:
+        return _DECIMALS[addr_lower]
+    if _graph_ref is not None:
+        meta = _graph_ref.token_metadata.get(addr_lower)
+        if meta and meta.get("decimals"):
+            return int(meta["decimals"])
+    return None
+
+
 def is_known_token(addr: str) -> bool:
     """Return True if we have a USD price for this token."""
     return token_price(addr) is not None

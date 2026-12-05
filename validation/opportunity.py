@@ -12,6 +12,10 @@ from typing import Any
 
 from config import ARB_EXEC_ABI, get_chain
 from executor.signer import recorded_agent_address
+# DSS-WO-ENG-018 WS-B: module-level import so the lender-mode preference uses
+# the SAME selection policy object the executor uses (and so tests can patch
+# the policy at the validation boundary).
+from executor.lender import select_lender
 from log import get_logger
 
 log = get_logger("opportunity_validation")
@@ -109,15 +113,54 @@ class OpportunityValidator:
             return self._reject(f"state moved from candidate block {block_number} to head {latest_number}")
         valid_until = context_block + 1
 
-        # Try both native contract lender modes. Mode 0 is useful when the
-        # deployed contract has Balancer; mode 1 exercises the pool flash-swap
-        # path and does not require an external lender.
+        # DSS-WO-ENG-018 WS-C: the pinned contract's V2 quote/swap math uses
+        # the FIXED 997/1000 formula (Exec.sol _swap/yieldOut via
+        # Helper.getAmountOutV2) — it never consults the pool's configured
+        # fee for a V2 pool. A V2-family pool whose actual fee differs from
+        # 0.30% therefore mismatches the contract's arithmetic (surplus
+        # retained by low-fee pools, guaranteed reverts on high-fee pools),
+        # and the route must not be marked execution-ready. Evidence-based:
+        # per-pool protocol/version metadata identifies V2 indices.
+        mismatch = self._v2_fee_mismatch(opp)
+        if mismatch:
+            return self._reject(mismatch)
+
+        # DSS-WO-ENG-018 WS-B: ONE lender-mode policy for the whole canonical
+        # path. The mode the VALIDATOR confirms is the mode economics,
+        # adversarial simulation and the final transaction construction all
+        # carry (``validated_lender_mode``). Mempool/backrun candidates
+        # deliberately execute with the pool flash-swap lender (mode 1 — the
+        # executor's mempool policy), so ONLY mode 1 is validated for them:
+        # attempting Balancer mode 0 first would validate a mode the executor
+        # never uses. Ordinary candidates ask the SAME select_lender policy
+        # the executor used to re-ask at execution time, and try the
+        # preferred mode FIRST; the other mode remains a fallback attempt
+        # whose success (recorded in validated_lender_mode) is the mode the
+        # rest of the path must use.
+        meta = opp.metadata or {}
+        arb_kind_value = getattr(getattr(opp, "arb_kind", None), "value", "")
+        is_mempool = bool(meta.get("is_mempool")) or arb_kind_value == "backrun"
+        if is_mempool:
+            mode_plan = ((1, "pool_flash_swap", False),)
+        else:
+            try:
+                preferred = select_lender(
+                    self.w3, self.chain_id, opp.tokens[0],
+                    int(meta.get("optimal_amount_in") or 0),
+                    for_mempool=False,
+                )
+                preferred_mode = int(preferred.mode)
+            except Exception as exc:
+                log.debug(f"Lender preference lookup failed ({exc}); trying flash-swap first")
+                preferred_mode = 1
+            if preferred_mode == 0:
+                mode_plan = ((0, "balancer", True), (1, "pool_flash_swap", False))
+            else:
+                mode_plan = ((1, "pool_flash_swap", False), (0, "balancer", True))
+
         attempts = []
         mode_evidence: list[dict] = []
-        for mode, lender, force_balancer in (
-            (0, "balancer", True),
-            (1, "pool_flash_swap", False),
-        ):
+        for mode, lender, force_balancer in mode_plan:
             result = self._validate_mode(
                 opp, sender, mode, lender, force_balancer, valid_until, context_block
             )
@@ -281,13 +324,51 @@ class OpportunityValidator:
         )
 
     @staticmethod
-    def _reject(reason: str) -> ValidationResult:
-        """Pre-check rejection: NO validation was performed (the quote and
-        simulation stages were never reached — MI-105-R1 WS-B)."""
-        return ValidationResult(False, "rejected", reason)
+    def _v2_fee_mismatch(opp) -> str:
+        """Reject reason when a V2-family pool's configured fee differs from
+        the contract's fixed 997/1000 math; empty string when consistent (or
+        when no per-pool protocol/version evidence exists to establish the
+        V2 indices — the check never guesses)."""
+        meta = opp.metadata or {}
+        fees_bps = meta.get("fees_bps") or []
+        protocols = meta.get("protocols") or []
+        versions = meta.get("versions") or []
+
+        def _is_v2(entry: object) -> bool:
+            value = str(getattr(entry, "value", entry) or "").lower()
+            if not value:
+                return False
+            if value == "uniswap_v2":
+                return True
+            if value.endswith("v2") and "v3" not in value:
+                return True
+            return False
+
+        mismatched = []
+        for i, fee in enumerate(fees_bps):
+            try:
+                fee_bps = int(fee)
+            except (TypeError, ValueError):
+                continue
+            is_v2 = False
+            if i < len(protocols) and _is_v2(protocols[i]):
+                is_v2 = True
+            if i < len(versions) and _is_v2(versions[i]):
+                is_v2 = True
+            if is_v2 and fee_bps != 30:
+                mismatched.append(f"pool[{i}] fee={fee_bps}bps")
+        if mismatched:
+            return (
+                "v2 fee mismatch with contract math (Exec.sol uses the fixed "
+                "997/1000 formula — a non-0.30% V2 pool must not be marked "
+                "execution-ready): " + ", ".join(mismatched)
+            )
+        return ""
 
     @staticmethod
     def _reject(reason: str) -> ValidationResult:
+        """Pre-check rejection: NO validation was performed (the quote and
+        simulation stages were never reached — MI-105-R1 WS-B)."""
         return ValidationResult(False, "rejected", reason)
 
 

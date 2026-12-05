@@ -62,18 +62,21 @@ from eth_abi import decode
 from eth_utils import to_bytes
 
 from config import (
-    CHAIN_ID, DEFAULT_GAS_UNITS, MIN_PROFIT_USD,
+    CHAIN_ID, DEFAULT_GAS_UNITS, GAS_MULTIPLIER, MIN_PROFIT_USD,
     ARB_EXEC_ABI, FLASHBOTS_RPCS, get_chain, execution_enabled,
 )
 from logger import Opportunity
 from tvl import token_price
 from optimizer import get_optimal_amount, _get_amount_out
 from utils.serializer import serialize
-from .lender import select_lender, get_balancer_vault
+from .lender import (  # select_lender is no longer called at execution time (DSS-WO-ENG-018 WS-B); kept importable so existing patch targets remain valid
+    LenderChoice, verify_lender_mode, select_lender, get_balancer_vault,
+)
 from .builder import (
     build_arb_data, build_execute_tx,
     build_batch_calls, build_execute_batch_tx,
-    is_profitable_after_gas,
+    is_profitable_after_gas,           # canonical wrapper kept importable for compat/patching
+    builder_tip_bps_for,
     MIN_EXECUTION_PROFIT_USD,
 )
 from .signer import sign_transaction, get_sender
@@ -96,12 +99,25 @@ class ExecutionResult:
     method: str           # relay method used: "direct" | "flashbots" | "refused"
     lender: str           # lender used
     amount_in: int        # actual amount borrowed
-    profit_wei: int       # expected profit
+    profit_wei: int       # EXPECTED profit (validated floor) — never claimed as actual
     gas_cost_usd: float
     error: str = ""
     profit_usd: int | None = None      # expected profit usd
     summary: dict | None = None # for batched tx: number of failed tx
     receipt: dict | None = None
+    # DSS-WO-ENG-018 WS-E: the outcome taxonomy keeps relay acceptance,
+    # on-chain inclusion and confirmation distinct. success=True means the
+    # execution is CONFIRMED (direct receipt with status 1); a relay
+    # acceptance alone is outcome="submitted" with success=False — it is
+    # never reported as executed before inclusion is confirmed.
+    outcome: str = ""                  # "confirmed" | "reverted" | "submitted" | "" (pre-submission failure)
+    gross_profit_confirmed_wei: int | None = None   # DONE event amt (gross, pre-tip)
+    done_profit_token: str | None = None            # DONE event token (tip policy depends on it)
+    builder_tip_paid_wei: int | None = None         # tip actually owed on the WETH path
+    gas_used: int | None = None                     # receipt gasUsed (actual)
+    effective_gas_price_wei: int | None = None      # receipt effectiveGasPrice (actual)
+    gas_expenditure_native_wei: int | None = None   # gasUsed × effectiveGasPrice
+    owner_net_pnl_token_wei: int | None = None      # gross − builder tip (token units; gas reported separately)
 
     def to_dict(self) -> dict:
         return {
@@ -114,6 +130,14 @@ class ExecutionResult:
             "gas_cost_usd": self.gas_cost_usd,
             "error": self.error,
             "receipt": self.receipt,
+            "outcome": self.outcome,
+            "gross_profit_confirmed_wei": self.gross_profit_confirmed_wei,
+            "done_profit_token": self.done_profit_token,
+            "builder_tip_paid_wei": self.builder_tip_paid_wei,
+            "gas_used": self.gas_used,
+            "effective_gas_price_wei": self.effective_gas_price_wei,
+            "gas_expenditure_native_wei": self.gas_expenditure_native_wei,
+            "owner_net_pnl_token_wei": self.owner_net_pnl_token_wei,
         }
 
 
@@ -252,6 +276,11 @@ class ArbExecutor:
             outcome = "skipped"
         elif result.method == "refused":
             outcome = "refused"
+        elif getattr(result, "outcome", "") == "submitted":
+            # DSS-WO-ENG-018 WS-E: relay acceptance alone — recorded as its
+            # own distinct audit outcome, never as success (inclusion not
+            # confirmed) and never as an execution failure.
+            outcome = "submitted"
         else:
             outcome = "success" if result.success else "failed"
         try:
@@ -365,16 +394,50 @@ class ArbExecutor:
         from_mempool  = meta.get("is_mempool", False)
         trigger_tx    = meta.get("trigger_tx", "")
         hop_count     = meta.get("hop_count", len(opp.pools))
-        gas_units     = meta.get("gas_units", DEFAULT_GAS_UNITS)
-        min_profit    = meta.get("min_profit", 0)
-        gas_cost_usd  = opp.gas_cost_usd
+        gas_cost_usd  = opp.gas_cost_usd if opp.gas_cost_usd is not None else 0.0
 
-        comp_map   = {"low": 1000, "medium": 2000, "high": 3000}
-        builder_tip_bps = comp_map.get(opp.competition_level, 1000)
+        # DSS-WO-ENG-018 WS-C: the ONE shared builder-tip policy — the same
+        # bps canonical economics priced (the contract pays the tip only on
+        # the WETH-profit path). Competition percentages unchanged.
+        builder_tip_bps = builder_tip_bps_for(opp.competition_level)
+
+        # DSS-WO-ENG-018 WS-A.4: the transaction gas limit comes from
+        # execution-grade evidence for the ACTUAL selected mode — the
+        # adversarial measurement of that mode when present, else the
+        # validated exact-transaction estimate — never stale detector
+        # heuristics (``gas_units`` detector metadata is no longer consulted
+        # for execution).
+        if meta.get("adversarial_gas_units"):
+            final_gas_estimate = int(meta["adversarial_gas_units"])
+            gas_units_source = "adversarial_simulation"
+        elif meta.get("validated_gas_units"):
+            final_gas_estimate = int(meta["validated_gas_units"])
+            gas_units_source = "validated_estimate"
+        else:
+            log.debug(
+                "Skipping: no execution-grade gas evidence "
+                "(validated_gas_units/adversarial_gas_units absent — failing "
+                "closed instead of using a detector heuristic)"
+            )
+            return [None] * 4 if for_batch else None
+
+        # DSS-WO-ENG-018 WS-A.5: a JUSTIFIED gas-limit margin. The estimate
+        # above is a point measurement at validation/simulation state; the
+        # executing transaction can consume more gas when state drifts before
+        # inclusion (especially for backruns executing after the target).
+        # The margin is the EXISTING chain-policy constant GAS_MULTIPLIER
+        # (config, env-tunable, default 1.2) — no invented multiplier — and
+        # it is an execution-completion allowance on the LIMIT only; canonical
+        # economics still cost gas at the estimate × the expected effective
+        # gas price, never at the margined limit.
+        gas_units = -(-final_gas_estimate * int(round(GAS_MULTIPLIER * 1000)) // 1000)  # ceil
+        if gas_units <= final_gas_estimate:
+            gas_units = final_gas_estimate
 
         token_in  = opp.tokens[0] if opp.tokens else ""
         pools     = opp.pools
         tokens    = opp.tokens
+        min_profit    = meta.get("min_profit", 0)
 
         if not token_in or not pools:
             log.debug("Skipping: missing token_in or pools")
@@ -400,9 +463,27 @@ class ArbExecutor:
             return [None] * 4 if for_batch else None
 
         if from_mempool:
-            # ── Step 2: Lender selection ──────────────────────────────────────────
+            # ── Step 2: lender mode — the VALIDATED mode, never re-selected ────
+            # DSS-WO-ENG-018 WS-B: mempool candidates are validated with the
+            # pool flash-swap lender (mode 1, the executor's deliberate
+            # mempool policy) and the SAME mode is carried into economics,
+            # adversarial simulation and construction. Re-selecting here
+            # could silently swap in an unvalidated mode after liquidity
+            # changed; a missing validated mode fails closed.
+            validated_mode = meta.get("validated_lender_mode")
+            if validated_mode is None:
+                log.debug("Skipping: no validated lender mode for mempool candidate")
+                return [None] * 4 if for_batch else None
+            mode = int(validated_mode)
+            lender = LenderChoice(
+                force_balancer=(mode == 0),
+                mode=mode,
+                lender_name="balancer" if mode == 0 else "pool_flash_swap",
+            )
+
+            # DSS-WO-ENG-018 WS-B: mempool path lets the contract compute its
+            # optimal borrow (amountIn = 0).
             amount_in = 0
-            lender = select_lender(self.w3, self.chain_id, token_in, amount_in, for_mempool=True)
 
             # Authoritative validated profit for a promoted mempool candidate
             # (DSS-WO-ENG-016 §3A, unit policy DSS-WO-ENG-017 §2).
@@ -425,6 +506,19 @@ class ArbExecutor:
             # unprofitably. A later successful Flashbots simulation never
             # overwrites or weakens this floor (DSS-WO-ENG-017 §2).
             min_profit = self._contract_min_profit(min_profit, profit_wei)
+
+            # DSS-WO-ENG-018 WS-D: the mempool path answers to the SAME
+            # canonical economics decision as the ordinary path (the
+            # enrichment already priced gas at the expected effective price,
+            # the WETH builder tip and the flash-loan fee).
+            if not meta.get("economics_profitable", False):
+                log.debug(
+                    "Skipping: canonical economics not profitable/unresolved "
+                    "(status=%s reason=%s)",
+                    meta.get("economics_status"),
+                    meta.get("economics_unresolved_reason"),
+                )
+                return [None] * 4 if for_batch else None
 
             arb_data = build_arb_data(
                 ad_tuple=ad_tuple,
@@ -465,17 +559,50 @@ class ArbExecutor:
                 log.debug("Skipping: profit_wei=0")
                 return None
 
-            # ── Step 2: Lender selection ──────────────────────────────────────────
-            lender = select_lender(self.w3, self.chain_id, token_in, amount_in)
-            log.debug(f"Lender: {lender.lender_name} mode={lender.mode}")
+            # ── Step 2: lender mode — the VALIDATED mode, verified ─────────────
+            # DSS-WO-ENG-018 WS-B: ordinary candidates carry the mode the
+            # validator confirmed (validated_lender_mode). The executor does
+            # NOT re-run lender selection (the old re-selection could choose
+            # a DIFFERENT mode than validation when Balancer liquidity
+            # changed); instead it verifies the validated mode is still
+            # feasible for this amount and FAILS CLOSED otherwise — a silent
+            # substitution of the other, unvalidated mode is never allowed.
+            validated_mode = meta.get("validated_lender_mode")
+            if validated_mode is None:
+                log.debug("Skipping: no validated lender mode — failing closed")
+                return [None] * 4 if for_batch else None
+            mode = int(validated_mode)
+            if not verify_lender_mode(self.w3, self.chain_id, token_in, amount_in, mode):
+                log.debug(
+                    "Skipping: validated lender mode %d no longer feasible for "
+                    "amount=%d (execution-relevant state changed) — revalidation "
+                    "required, no mode substitution", mode, amount_in,
+                )
+                return [None] * 4 if for_batch else None
+            lender = LenderChoice(
+                force_balancer=(mode == 0),
+                mode=mode,
+                lender_name="balancer" if mode == 0 else "pool_flash_swap",
+            )
+            log.debug(f"Lender (validated): {lender.lender_name} mode={lender.mode}")
 
-            # ── Step 3: Profit gate ─────────────────────────────────────────────────
-            if not is_profitable_after_gas(
-                profit_wei, token_in, gas_cost_usd,
-                min_profit_usd=max(MIN_PROFIT_USD, MIN_EXECUTION_PROFIT_USD),
-            ):
-                log.debug(f"Skipping: profit below gas threshold (gas=${gas_cost_usd:.3f})")
-                return None
+            # ── Step 3: Profit gate — ONE canonical economics decision ─────────
+            # DSS-WO-ENG-018 WS-D: the authoritative minimum-net-profit
+            # decision is the canonical economics enrichment
+            # (ExecutionEconomics — gross − gas at the expected effective
+            # price − loan fee − protocol − builder tip − buffer) evaluated
+            # against the env-configured MIN_PROFIT_USD. The old
+            # is_profitable_after_gas here was a SECOND independent
+            # calculation with a native-price fallback on unknown tokens.
+            # An unresolved or unprofitable economics status fails closed.
+            if not meta.get("economics_profitable", False):
+                log.debug(
+                    "Skipping: canonical economics not profitable/unresolved "
+                    "(status=%s reason=%s)",
+                    meta.get("economics_status"),
+                    meta.get("economics_unresolved_reason"),
+                )
+                return [None] * 4 if for_batch else None
 
             # ── Step 3b: validated-floor contract guard (DSS-WO-ENG-017 §2) ──────
             # Ordinary opportunities get the SAME validated-floor protection
@@ -534,6 +661,17 @@ class ArbExecutor:
             #     (is_profitable_after_gas / execution_economics); only the
             #     gas LIMIT estimate is refined from the measured gas_used.
             gas_units = sim_result.get("gas_used", gas_units)
+            if sim_result.get("gas_used"):
+                # DSS-WO-ENG-018 WS-A.5: the Flashbots simulation measured the
+                # EXACT constructed transaction (same arb_data, validated
+                # mode, tip); the same documented GAS_MULTIPLIER margin
+                # applies to this final measurement too, so the limit keeps
+                # its state-drift allowance. Economics still cost gas at the
+                # unmargined estimate × the expected effective price.
+                sim_gas = int(sim_result["gas_used"])
+                margined = -(-sim_gas * int(round(GAS_MULTIPLIER * 1000)) // 1000)
+                gas_units = max(gas_units, margined)
+                gas_units_source = "flashbots_simulation"
 
         if for_batch:
             return arb_data, gas_units, gas_cost_usd, builder_tip_bps
@@ -574,18 +712,43 @@ class ArbExecutor:
             use_flashbots = self.use_flashbots
         )
 
-        # ── Step 8: Receipt (direct only) ─────────────────────────────────────
+        # ── Step 8: Receipt (direct only) — DSS-WO-ENG-018 WS-E ──────────────
+        # Relay acceptance is distinguishable from inclusion: only a DIRECT
+        # submission gets a receipt, and only receipt status 1 with a DONE
+        # event is outcome="confirmed". Flashbots bundle acceptance alone is
+        # outcome="submitted" with success=False — never reported as executed
+        # before inclusion is confirmed. Actual gross profit comes from the
+        # DONE event; the builder tip (WETH-profit path only) and the actual
+        # gas expenditure (gasUsed × effectiveGasPrice) are separated from it
+        # for owner/operator net PnL.
         receipt = None
+        outcome = ""
+        evidence = {}
         if result.success and result.method == "direct":
             receipt = wait_for_receipt(self.w3, result.tx_hash, timeout=30)
             if receipt:
                 status = receipt.get("status", 0)
+                evidence = self.extract_done_evidence(receipt, builder_tip_bps)
                 if status == 1:
-                    profit = self.extract_profit(receipt)
-                    log.info(f"✅ Arb confirmed | tx={result.tx_hash[:16]} profit_wei={profit}")
+                    outcome = "confirmed"
+                    log.info(
+                        f"✅ Arb confirmed | tx={result.tx_hash[:16]} "
+                        f"gross_wei={evidence.get('gross_amt')} tip_wei={evidence.get('builder_tip_wei')} "
+                        f"gas_wei={evidence.get('gas_expenditure_native_wei')}"
+                    )
                 else:
-                    log.warning(f"❌ Arb reverted on-chain | tx={result.tx_hash[:16]}")
+                    outcome = "reverted"
                     result.success = False
+                    log.warning(f"❌ Arb reverted on-chain | tx={result.tx_hash[:16]}")
+            else:
+                # relay accepted but no receipt within the window: inclusion
+                # UNCONFIRMED — the submission is reported as such, not as
+                # an executed trade.
+                outcome = "submitted"
+                result.success = False
+        elif result.success and result.method == "flashbots":
+            outcome = "submitted"
+            result.success = False
 
         return ExecutionResult(
             success=result.success,
@@ -597,6 +760,14 @@ class ArbExecutor:
             gas_cost_usd=gas_cost_usd,
             error=result.error,
             receipt=receipt,
+            outcome=outcome,
+            gross_profit_confirmed_wei=evidence.get("gross_amt"),
+            done_profit_token=evidence.get("token"),
+            builder_tip_paid_wei=evidence.get("builder_tip_wei"),
+            gas_used=evidence.get("gas_used"),
+            effective_gas_price_wei=evidence.get("effective_gas_price_wei"),
+            gas_expenditure_native_wei=evidence.get("gas_expenditure_native_wei"),
+            owner_net_pnl_token_wei=evidence.get("owner_net_pnl_token_wei"),
         )
 
     def _execute_batch(self, opps: list[Opportunity], block_number) -> ExecutionResult | None:
@@ -633,21 +804,30 @@ class ArbExecutor:
             use_flashbots = self.use_flashbots
         )
 
-        # ── Step 8: Receipt (direct only) ─────────────────────────────────────
+        # ── Step 8: Receipt (direct only) — WS-E outcome taxonomy ────────────
         receipt = None
         batch_result = {}
         summary = None
+        outcome = ""
         if result.success and result.method == "direct":
             receipt = wait_for_receipt(self.w3, result.tx_hash, timeout=30)
             if receipt:
                 status = receipt.get("status", 0)
                 if status == 1:
+                    outcome = "confirmed"
                     batch_result = self.extract_batch_result(receipt)
                     summary = batch_result.get('summary')
                     log.info(f"✅ Batch Arb confirmed | tx={result.tx_hash[:16]} | summary: ({summary.successful} successful, {summary.failed} failed)" if summary else f"✅ Batch Arb confirmed | tx={result.tx_hash[:16]}")
                 else:
-                    log.warning(f"❌ Batch Arb reverted on-chain | tx={result.tx_hash[:16]}")
+                    outcome = "reverted"
                     result.success = False
+                    log.warning(f"❌ Batch Arb reverted on-chain | tx={result.tx_hash[:16]}")
+            else:
+                outcome = "submitted"
+                result.success = False
+        elif result.success and result.method == "flashbots":
+            outcome = "submitted"
+            result.success = False
         return ExecutionResult(
             success=result.success,
             tx_hash=result.tx_hash,
@@ -660,6 +840,7 @@ class ArbExecutor:
             summary=summary if batch_result else None,
             error=result.error,
             receipt=receipt,
+            outcome=outcome,
         )
 
     def _best_amount(
@@ -701,17 +882,59 @@ class ArbExecutor:
         # Pick the amount with highest verified profit
         return max(results, key=lambda x: x[1])
 
-    def extract_profit(self, receipt):
-        """Extract profit from transaction receipt"""
+    def extract_done_evidence(self, receipt, builder_tip_bps: int = 0) -> dict:
+        """Confirmed-execution evidence from a receipt (DSS-WO-ENG-018 WS-E).
+
+        The DONE event records the GROSS profit BEFORE the WETH builder tip
+        (Exec.sol `_processProfit` emits ``DONE(tIn, profit)`` before the
+        tip payment), so:
+          * ``gross_amt`` is the event's raw gross profit — never presented
+            as owner PnL by itself;
+          * ``builder_tip_wei`` is the tip owed on the WETH-profit path only
+            (gross × the SAME shared policy bps the transaction carried),
+            zero on non-WETH paths the contract pays no tip for;
+          * actual gas expenditure comes from the receipt's
+            ``gasUsed × effectiveGasPrice`` — real execution evidence, not a
+            preflight quote;
+          * ``owner_net_pnl_token_wei = gross − tip`` in the DONE token's
+            base units, with gas expenditure reported separately in native
+            wei (they are different denominations and are never silently
+            mixed).
+        """
         try:
-            event = self._arb_exec.events.DONE().process_receipt(receipt)
-            if event:
-                args = event[0].args
-                return args.amt
-            return 0
+            events = self._arb_exec.events.DONE().process_receipt(receipt)
+            if not events:
+                return {}
+            args = events[0].args
+            token = str(args.token)
+            gross = int(args.amt)
+            wrapped_native = (self._chain.wrapped_native or "").lower()
+            tip_paid_path = bool(wrapped_native and token.lower() == wrapped_native)
+            tip = (gross * int(builder_tip_bps) // 10_000) if tip_paid_path else 0
+            gas_used = int(receipt.get("gasUsed", 0) or 0)
+            effective_gas_price = int(receipt.get("effectiveGasPrice", 0) or 0)
+            return {
+                "token": token,
+                "gross_amt": gross,
+                "builder_tip_wei": tip,
+                "tip_paid_path": tip_paid_path,
+                "gas_used": gas_used,
+                "effective_gas_price_wei": effective_gas_price,
+                "gas_expenditure_native_wei": gas_used * effective_gas_price,
+                "owner_net_pnl_token_wei": gross - tip,
+            }
         except Exception as e:
             log.error(f"Error parsing profit event: {e}")
-            return 0
+            return {}
+
+    def extract_profit(self, receipt):
+        """Extract gross profit from transaction receipt (compat accessor —
+        the gross DONE amt; see extract_done_evidence for the full WS-E
+        evidence breakdown)."""
+        evidence = self.extract_done_evidence(receipt)
+        if evidence:
+            return evidence["gross_amt"]
+        return 0
 
     def extract_batch_result(self, receipt):
         """

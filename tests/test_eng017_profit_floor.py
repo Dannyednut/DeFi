@@ -92,6 +92,12 @@ def _opp(*, is_mempool: bool, token_in: str, floor: int | None = None,
         "root_token": token_in,
         "fees_pip": [3000, 3000],
         "gas_units": 300_000,
+        # ENG-018: execution-grade gas evidence + validated lender mode are
+        # always present post-validation; the executor fails closed without
+        # them (no detector-heuristic fallback, no mode re-selection).
+        "validated_gas_units": 300_000,
+        "validated_lender_mode": 1,
+        "validated_lender": "pool_flash_swap",
         "economics_profitable": True,
     }
     if floor is not None:
@@ -205,7 +211,7 @@ class TestOrdinaryPathValidatedFloor(_EnabledExecutorTestMixin, unittest.TestCas
         result = self.executor.submit(_opp(is_mempool=False, token_in=TOKEN_18,
                                            floor=FLOOR_18, quote=int(FLOOR_18 * 1.1)))
         self.assertIsNotNone(result)
-        self.assertTrue(result.success)
+        self.assertEqual(result.outcome, "submitted")  # WS-E: relay acceptance ≠ confirmed inclusion
         arb_data = self.build_tx.call_args.kwargs["arb_data"]
         self.assertEqual(arb_data["minProfit"], FLOOR_18)
 
@@ -298,11 +304,12 @@ class TestFlashbotsSimulationFloorIntegrity(_EnabledExecutorTestMixin, unittest.
             result = self.executor.submit(_opp(is_mempool=False, token_in=TOKEN_18,
                                                floor=FLOOR_18))
         self.assertIsNotNone(result)
-        self.assertTrue(result.success)
+        self.assertEqual(result.outcome, "submitted")  # WS-E: relay acceptance ≠ confirmed inclusion
         arb_data = self.build_tx.call_args.kwargs["arb_data"]
         self.assertEqual(arb_data["minProfit"], FLOOR_18)
         # Only the gas LIMIT is refined from the simulation.
-        self.assertEqual(self.build_tx.call_args.kwargs["gas_units"], 210_000)
+        # WS-A.5 margin: ceil(210_000 × 1.2) on the LIMIT only.
+        self.assertEqual(self.build_tx.call_args.kwargs["gas_units"], 252_000)
 
     def test_mempool_path_simulation_keeps_validated_floor(self):
         self.executor.use_flashbots = True
@@ -313,10 +320,11 @@ class TestFlashbotsSimulationFloorIntegrity(_EnabledExecutorTestMixin, unittest.
             result = self.executor.submit(_opp(is_mempool=True, token_in=TOKEN_18,
                                                floor=FLOOR_18))
         self.assertIsNotNone(result)
-        self.assertTrue(result.success)
+        self.assertEqual(result.outcome, "submitted")  # WS-E: relay acceptance ≠ confirmed inclusion
         arb_data = self.build_tx.call_args.kwargs["arb_data"]
         self.assertEqual(arb_data["minProfit"], FLOOR_18)
-        self.assertEqual(self.build_tx.call_args.kwargs["gas_units"], 210_000)
+        # WS-A.5 margin: ceil(210_000 × 1.2) on the LIMIT only.
+        self.assertEqual(self.build_tx.call_args.kwargs["gas_units"], 252_000)
 
 
 class TestTokenDenominationAgnosticism(_EnabledExecutorTestMixin, unittest.TestCase):
@@ -327,7 +335,7 @@ class TestTokenDenominationAgnosticism(_EnabledExecutorTestMixin, unittest.TestC
         result = self.executor.submit(_opp(is_mempool=True, token_in=TOKEN_6,
                                            floor=FLOOR_6))
         self.assertIsNotNone(result)
-        self.assertTrue(result.success)
+        self.assertEqual(result.outcome, "submitted")  # WS-E: relay acceptance ≠ confirmed inclusion
         arb_data = self.build_tx.call_args.kwargs["arb_data"]
         self.assertEqual(arb_data["minProfit"], FLOOR_6)
         self.assertEqual(arb_data["tokenIn"], TOKEN_6)
@@ -338,7 +346,7 @@ class TestTokenDenominationAgnosticism(_EnabledExecutorTestMixin, unittest.TestC
         result = self.executor.submit(_opp(is_mempool=True, token_in=TOKEN_18,
                                            floor=FLOOR_18))
         self.assertIsNotNone(result)
-        self.assertTrue(result.success)
+        self.assertEqual(result.outcome, "submitted")  # WS-E: relay acceptance ≠ confirmed inclusion
         arb_data = self.build_tx.call_args.kwargs["arb_data"]
         self.assertEqual(arb_data["minProfit"], FLOOR_18)
         self.assertEqual(arb_data["tokenIn"], TOKEN_18)

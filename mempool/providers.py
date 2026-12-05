@@ -1,13 +1,52 @@
-"""Chain-aware pending-transaction stream providers.
+"""Provider-aware pending-transaction stream selection.
 
 A node's mempool is local; no single public RPC gives a complete global view.
-This module therefore treats every stream as a partial observation and supports
-multiple independent websocket sources per chain.
+This module treats every stream as a partial observation and selects the
+subscription METHOD from the EFFECTIVE websocket endpoint's provider — not
+from the chain id alone (MI-106-R1 WS-A: the repository's default Ethereum
+endpoint is ``config.get_ws_url(1)`` == ``wss://ethereum.drpc.org``, which
+outranks the configured Alchemy endpoint by priority, so the previous
+chain-id-only selection sent an Alchemy-specific method to a non-Alchemy
+provider).
+
+Provider decision table (sources recorded in the delivery report):
+
+┌────────────────────┬─────────────────────────────┬──────────────────────────────────────────────┐
+│ provider (by host) │ method                      │ filter / notes                               │
+├────────────────────┼─────────────────────────────┼──────────────────────────────────────────────┤
+│ alchemy, chains    │ alchemy_pendingTransactions │ {"toAddress": [≤1000], "hashesOnly": false}  │
+│ 1/11155111/137     │                             │ documented: ETH mainnet, ETH Sepolia, Matic  │
+│ alchemy, other     │ newPendingTransactions      │ filtered support NOT established → standard  │
+│  chains            │                             │                                              │
+│ drpc               │ drpc_pendingTransactions    │ full transaction objects, NO speculative     │
+│                    │                             │ filter object (filter support not verifiable │
+│                    │                             │ from the accessible docs — the watcher's     │
+│                    │                             │ existing local target/stalked filtering      │
+│                    │                             │ narrows the stream)                          │
+│ unknown            │ newPendingTransactions      │ deliberately selected standard method; NO    │
+│                    │                             │ provider-specific method sent speculatively  │
+│ explicit override  │ MEMPOOL_PENDING_SUBSCRIPTION│ used verbatim for that endpoint              │
+└────────────────────┴─────────────────────────────┴──────────────────────────────────────────────┘
+
+Rationale for the dRPC full-object method over its hash variant: with
+``newPendingTransactions`` every pending hash would need a ~20 CU
+``eth_getTransactionByHash`` fetch BEFORE local filtering, exceeding the
+~5 fetches/s CU budget on mainnet traffic; ``drpc_pendingTransactions``
+delivers full objects so local filtering needs no fetch at all. This is a
+deliberate, recorded selection — not a silent broadening: the watcher's
+existing target/stalked local filtering, bounded in-flight work, bounded
+queue and all loss counters remain exactly as before.
+
+DO NOT claim live provider acceptance from documentation or mocked tests:
+whether dRPC accepts the subscription (and what it actually streams) is only
+provable from a live session — the JSON-RPC handshake validation in the
+watcher surfaces any rejection loudly instead of guessing.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 
 @dataclass(frozen=True)
@@ -20,22 +59,149 @@ class PendingStreamConfig:
     priority: int = 1
 
 
-# Alchemy's current documentation lists Ethereum, Sepolia, Polygon, Arbitrum
-# and Optimism for the filtered pending subscription. Keep this explicit because
-# pending-stream support is provider/chain specific and never global.
-ALCHEMY_FILTERED_PENDING_CHAINS = frozenset({1, 11155111, 137, 42161, 10})
+# DSS-WO-MI-106 WS-A: reconciled against the provider's own documentation
+# (alchemy.com/docs/reference/alchemy-pendingtransactions, retrieved 2026-11):
+# the filtered ``alchemy_pendingTransactions`` subscription is documented as
+# supported on ETH Mainnet, ETH Sepolia and Matic (Polygon) Mainnet ONLY. The
+# pre-MI-106 set also listed Arbitrum (42161) and Optimism (10), which the
+# documentation does NOT — there the filtered subscription is rejected with a
+# JSON-RPC error, which the old watcher silently swallowed (it logged
+# "Subscribed" before any acknowledgement and treated the error response as
+# noise), producing a connected-but-permanently-silent stream. MI-106-R1:
+# method selection is resolved per PROVIDER from the effective endpoint URL.
+ALCHEMY_FILTERED_PENDING_CHAINS = frozenset({1, 11155111, 137})
+
+# Documented filter limit: "A maximum of 1000 addresses can be added in the
+# addresses filter" — 1k UNIQUE addresses COMBINED across fromAddress and
+# toAddress. The watcher therefore snapshots at most this many addresses into
+# ``toAddress`` and records a truncation when the configured set exceeds it.
+ALCHEMY_FILTER_ADDRESS_LIMIT = 1000
+
+# The provider documents NO way to modify a subscription's address filter after
+# it is established — the only lifecycle operation is unsubscribe/resubscribe.
+# The watcher therefore treats the server-side filter as FIXED at subscribe
+# time (the configured router set, stable for the process lifetime) and keeps
+# dynamically learned addresses as LOCAL acceptance filters only.
+ALCHEMY_FILTER_FIXED_AT_SUBSCRIBE = True
+
+STANDARD_PENDING_SUBSCRIPTION = "newPendingTransactions"
+ALCHEMY_PENDING_SUBSCRIPTION = "alchemy_pendingTransactions"
+DRPC_PENDING_SUBSCRIPTION = "drpc_pendingTransactions"
+
+VALID_SUBSCRIPTION_METHODS = frozenset({
+    STANDARD_PENDING_SUBSCRIPTION,
+    ALCHEMY_PENDING_SUBSCRIPTION,
+    DRPC_PENDING_SUBSCRIPTION,
+})
 
 
-def subscription_for(chain_id: int, *, prefer_filtered: bool = True) -> str:
-    if prefer_filtered and int(chain_id) in ALCHEMY_FILTERED_PENDING_CHAINS:
-        return "alchemy_pendingTransactions"
-    return "newPendingTransactions"
+def provider_for_url(url: str | None) -> str:
+    """Identify the provider from the EFFECTIVE websocket endpoint host.
+
+    "alchemy" / "drpc" are recognized from the hostname; anything else is an
+    explicit, fail-closed ``unknown`` — no provider-specific method is sent
+    speculatively for it."""
+    if not url:
+        return "unknown"
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return "unknown"
+    if "alchemy" in host:
+        return "alchemy"
+    if "drpc" in host:
+        return "drpc"
+    return "unknown"
 
 
-def build_streams(chain_id: int, ws_urls: list[str], *, prefer_filtered: bool = True) -> list[PendingStreamConfig]:
-    sub = subscription_for(chain_id, prefer_filtered=prefer_filtered)
+def subscription_for(
+    chain_id: int,
+    url: str | None = None,
+    *,
+    prefer_filtered: bool = True,
+    override: str | None = None,
+) -> str:
+    """Select the pending-transaction subscription method for the endpoint.
+
+    ``url`` is the EFFECTIVE websocket endpoint (not just the chain). Without a
+    recognizable provider the standard method is returned — a deliberate
+    selection, never a speculative provider-specific one. ``override`` (the
+    MEMPOOL_PENDING_SUBSCRIPTION setting) selects the method for that endpoint
+    explicitly; it must be a known method name."""
+    if override and override != "auto":
+        if override not in VALID_SUBSCRIPTION_METHODS:
+            raise ValueError(
+                f"MEMPOOL_PENDING_SUBSCRIPTION={override!r} is not a valid pending "
+                f"subscription method {sorted(VALID_SUBSCRIPTION_METHODS)}"
+            )
+        return override
+    provider = provider_for_url(url)
+    if prefer_filtered and provider == "alchemy" and int(chain_id) in ALCHEMY_FILTERED_PENDING_CHAINS:
+        return ALCHEMY_PENDING_SUBSCRIPTION
+    if prefer_filtered and provider == "drpc":
+        return DRPC_PENDING_SUBSCRIPTION
+    return STANDARD_PENDING_SUBSCRIPTION
+
+
+def build_subscription_params(
+    chain_id: int,
+    targets: set[str],
+    *,
+    url: str | None = None,
+    prefer_filtered: bool = True,
+    override: str | None = None,
+) -> tuple[str, list, dict]:
+    """Return (subscription, params, decision) for an eth_subscribe request.
+
+    The filter shape follows the provider documentation — for Alchemy's
+    filtered pending subscription ``{"toAddress": [...], "hashesOnly": false}``
+    capped at the documented 1000-address limit (truncation is reported by the
+    caller's counters, never applied silently). No filter object is attached
+    for methods whose filter support is not established (dRPC) or that have no
+    filter parameter at all (the standard subscription); the watcher's local
+    target/stalked filtering remains the narrowing mechanism there. Full
+    transaction objects are requested only where a narrow server-side filter
+    is established, avoiding an ``eth_getTransactionByHash`` round-trip per
+    notification."""
+    subscription = subscription_for(
+        chain_id, url, prefer_filtered=prefer_filtered, override=override
+    )
+    params: list = [subscription]
+    provider = provider_for_url(url)
+    filter_obj = None
+    if subscription == ALCHEMY_PENDING_SUBSCRIPTION:
+        chosen = sorted({a.lower() for a in targets if a})[:ALCHEMY_FILTER_ADDRESS_LIMIT]
+        filter_obj = {"toAddress": chosen, "hashesOnly": False}
+        params.append(filter_obj)
+    decision = {
+        "provider": provider,
+        "method": subscription,
+        "filter_attached": filter_obj is not None,
+        "filter_addresses": len(filter_obj["toAddress"]) if filter_obj else 0,
+        "override_used": bool(override and override != "auto"),
+        "reason": (
+            "explicit MEMPOOL_PENDING_SUBSCRIPTION override"
+            if override and override != "auto"
+            else f"provider={provider} chain={chain_id} documented-support decision"
+        ),
+    }
+    return subscription, params, decision
+
+
+def build_streams(
+    chain_id: int,
+    ws_urls: list[str],
+    *,
+    prefer_filtered: bool = True,
+    override: str | None = None,
+) -> list[PendingStreamConfig]:
     return [
-        PendingStreamConfig(chain_id=int(chain_id), name=f"ws-{i}", url=url, subscription=sub, priority=i)
+        PendingStreamConfig(
+            chain_id=int(chain_id), name=f"ws-{i}", url=url,
+            subscription=subscription_for(
+                chain_id, url, prefer_filtered=prefer_filtered, override=override),
+            priority=i,
+        )
         for i, url in enumerate(ws_urls)
         if url
     ]

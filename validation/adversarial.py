@@ -62,23 +62,56 @@ class AdversarialSimulator:
         return out
 
     def _build_candidate_tx(self, opp, sender: str, block_number: int) -> dict:
+        """Build the candidate transaction from VALIDATED evidence.
+
+        DSS-WO-ENG-018 WS-B: the lender mode is the mode the validator
+        CONFIRMED (``validated_lender_mode``) — never a hardcoded Balancer
+        mode 0. The adversarial simulation must model the ACTUAL candidate
+        mode; silently simulating a different lender mode would "validate" a
+        transaction that is never constructed.
+
+        DSS-WO-ENG-018 WS-C: the builder tip is the SHARED policy tip
+        (``builder_tip_bps_for``) — the same bps the final constructed
+        transaction carries, so the simulation's economics match the real
+        execution (Exec.sol pays the tip only on the WETH-profit path).
+
+        DSS-WO-ENG-018 WS-A: the quote evidence (optimal amountIn + the
+        validator's retention floor) is REUSED from the validator instead of
+        re-running ``yieldOut``. At the same enforced block the quote is a
+        pure view call — a re-quote adds one full EVM route execution and one
+        RPC round-trip without adding any evidence.
+        """
         if not self.contract:
             raise RuntimeError("no ArbExec configured")
-        meta = opp.metadata
+        meta = opp.metadata or {}
+        validated_mode = meta.get("validated_lender_mode")
+        if validated_mode is None:
+            raise RuntimeError(
+                "validated lender mode missing — the adversarial simulation "
+                "refuses to model an unvalidated lender mode (WS-B)"
+            )
+        mode = int(validated_mode)
+        amount_in = meta.get("quote_amount_in_raw")
+        floor = meta.get("validated_profit_floor_wei")
+        if amount_in is None or not floor or int(floor) <= 0:
+            raise RuntimeError(
+                "validated quote evidence missing (amount/floor) — the "
+                "adversarial simulation fails closed instead of re-deriving "
+                "an unvalidated amount"
+            )
+        from executor.builder import builder_tip_bps_for
         fees = meta.get("fees_pip", [int(f * 100) for f in meta.get("fees_bps", [])])
         raw = (
-            0, 0,
+            int(amount_in), int(floor),
             [self.w3.to_checksum_address(t) for t in opp.tokens],
             [self.w3.to_checksum_address(p) for p in opp.pools],
             [int(x) for x in fees],
-            self.w3.to_checksum_address(opp.tokens[0]), 0,
+            self.w3.to_checksum_address(opp.tokens[0]), mode,
         )
-        ad, quote = self.contract.functions.yieldOut(raw).call(block_identifier=block_number)
-        if int(quote) <= 0:
-            raise RuntimeError("candidate quote is non-positive")
-        floor = max(1, int(quote) * 9000 // 10000)
-        ad = (int(ad[0]), floor, list(ad[2]), list(ad[3]), list(ad[4]), ad[5], int(ad[6]))
-        tx = self.contract.functions.swap(ad, True, 0, int(block_number) + 1).build_transaction({
+        tx = self.contract.functions.swap(
+            raw, mode == 0, builder_tip_bps_for(opp.competition_level),
+            int(block_number) + 1,
+        ).build_transaction({
             "from": sender, "chainId": self.chain_id, "value": 0,
         })
         tx["to"] = self.w3.to_checksum_address(self.address)

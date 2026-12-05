@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from dataclasses import dataclass
 from enum import Enum
 
-from config import execution_enabled
+from config import execution_enabled, MIN_PROFIT_USD
 from log import get_logger
 
 if TYPE_CHECKING:
@@ -96,7 +96,11 @@ class ExecutionRouter:
         tracker: "OpportunityTracker",
         executor: "ArbExecutor | None",
         *,
-        min_profit_usd: float = 0.01,
+        # DSS-WO-ENG-018 WS-D: the ONE authoritative minimum-net-profit
+        # policy is the env-configured MIN_PROFIT_USD (the same threshold the
+        # detector screening and the canonical economics enrichment use) —
+        # the old local 0.01 default silently diverged from it.
+        min_profit_usd: float = MIN_PROFIT_USD,
         max_executions_per_block: int = 3,
         streaming_multiplier: float = 2.0,
         queue_size: int = 10,
@@ -444,34 +448,45 @@ class ExecutionRouter:
         if not result:
             return
             
-        # Update execution count
+        # Update execution count — DSS-WO-ENG-018 WS-E: ONLY a CONFIRMED
+        # execution (on-chain receipt with status 1) counts as executed. A
+        # relay acceptance alone (outcome="submitted") is distinguishable
+        # from inclusion and never counts, and the lifecycle is not closed
+        # as EXECUTED for it.
         with self._executed_lock:
-            if result.success:
+            if result.success and getattr(result, "outcome", "") == "confirmed":
                 self._executed_count += 1
         
         if not result.success:
+            if getattr(result, "outcome", "") == "submitted":
+                log.info(
+                    f"[ROUTER] SUBMITTED (inclusion unconfirmed) | {routed.source.value} | "
+                    f"tx={getattr(result, 'tx_hash', '')[:16] if hasattr(result, 'tx_hash') else 'N/A'} | fp={fp[:8]}"
+                )
             return
             
-        # Calculate actual profit
+        # Calculate actual owner/operator profit from CONFIRMED execution
+        # evidence only (DSS-WO-ENG-018 WS-E): the DONE event's gross profit,
+        # minus the builder tip the contract actually paid on the WETH-profit
+        # path, with the actual gas expenditure (gasUsed × effectiveGasPrice)
+        # accounted separately — never the preflight quote.
         actual_profit_usd = 0.0
-        if result.profit_wei > 0 and opp.tokens:
+        confirmed_gross = getattr(result, "gross_profit_confirmed_wei", None)
+        done_token = getattr(result, "done_profit_token", None) or (opp.tokens[0] if opp.tokens else None)
+        if result.outcome == "confirmed" and confirmed_gross is not None and done_token:
             from tvl import token_price, token_decimals
-            root_token = opp.tokens[0]
-            # token_price() legitimately returns None when a token has no
-            # price data available (e.g. a very recently discovered pool, or
-            # a transient price-feed gap) -- this used to be compared
-            # directly (`if token_price_usd > 0:`), which raised a TypeError
-            # for None. That TypeError was only caught by this method's
-            # caller's broad exception handler, several frames up, meaning
-            # tracker.close_executed() below was never reached: a genuinely
-            # successful, executed trade's PnL/lifecycle record would be
-            # silently dropped whenever its token's price was momentarily
-            # unavailable. Treat unknown price as 0 USD (can't value it, not
-            # an error) rather than letting the comparison crash.
-            token_price_usd = token_price(root_token) or 0.0
-            decimals = token_decimals(root_token)
-            if token_price_usd > 0:
-                actual_profit_usd = (result.profit_wei / (10 ** decimals)) * token_price_usd
+            token_price_usd = token_price(done_token) or 0.0
+            decimals = token_decimals(done_token)
+            if token_price_usd > 0 and decimals:
+                owner_net_wei = getattr(result, "owner_net_pnl_token_wei", None)
+                if owner_net_wei is None:
+                    owner_net_wei = confirmed_gross
+                actual_profit_usd = (owner_net_wei / (10 ** decimals)) * token_price_usd
+                gas_native_wei = getattr(result, "gas_expenditure_native_wei", None) or 0
+                native_price = token_price(self._native_token_for(opp)) or 0.0
+                if native_price > 0:
+                    gas_usd = (gas_native_wei / 1e18) * native_price
+                    actual_profit_usd -= gas_usd
         
         # Close in lifecycle
         block_number = getattr(result, 'block_number', 0) or 0
@@ -482,6 +497,14 @@ class ExecutionRouter:
             f"tx={result.tx_hash[:16] if hasattr(result, 'tx_hash') else 'N/A'} | "
             f"profit=${actual_profit_usd:.4f} | fp={fp[:8]}"
         )
+
+    def _native_token_for(self, opp) -> str:
+        """The chain's wrapped-native token for gas valuation (WS-E)."""
+        try:
+            from config import get_chain
+            return get_chain(int(opp.chain_id)).wrapped_native
+        except Exception:
+            return ""
     
     def _execute_batch(
         self, 
@@ -592,7 +615,10 @@ def create_router(
     return ExecutionRouter(
         tracker=tracker,
         executor=executor,
-        min_profit_usd=cfg.get("MIN_PROFIT_USD", 0.01),
+        # DSS-WO-ENG-018 WS-D: the authoritative threshold is the env-
+        # configured MIN_PROFIT_USD; a config-dict override may still pass
+        # one explicitly, but the default no longer silently diverges.
+        min_profit_usd=cfg.get("MIN_PROFIT_USD", MIN_PROFIT_USD),
         max_executions_per_block=cfg.get("MAX_EXECUTIONS", 3),
         streaming_multiplier=cfg.get("STREAMING_MULTIPLIER", 2.0),
         queue_size=cfg.get("QUEUE_SIZE", 10),

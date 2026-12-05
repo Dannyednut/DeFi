@@ -857,7 +857,9 @@ class TestQuoteSizeEvidence(RecorderBase):
         validator, captured = self._validator()
         opp = T._opp([P1, P2], [WETH, A, WETH], meta={
             "execution_supported": True, "fees_bps": [30, 30]})
-        with mock.patch("validation.opportunity.recorded_agent_address",
+        with mock.patch("validation.opportunity.select_lender",
+                        return_value=types.SimpleNamespace(mode=0)), \
+             mock.patch("validation.opportunity.recorded_agent_address",
                         return_value="0x" + "22" * 20):
             result = validator.validate(opp, block_number=100)
         self.assertTrue(result.ok)
@@ -899,7 +901,9 @@ class TestQuoteSizeEvidence(RecorderBase):
             return 123_456
 
         validator.w3.eth.estimate_gas = counting_est
-        with mock.patch("validation.opportunity.recorded_agent_address",
+        with mock.patch("validation.opportunity.select_lender",
+                        return_value=types.SimpleNamespace(mode=0)), \
+             mock.patch("validation.opportunity.recorded_agent_address",
                         return_value="0x" + "22" * 20):
             try:
                 result = validator.validate(opp, block_number=100)
@@ -955,7 +959,9 @@ class TestQuoteSizeEvidence(RecorderBase):
         validator, _ = self._validator(fail_sim_call=True)
         opp = T._opp([P1, P2], [WETH, A, WETH], meta={
             "execution_supported": True, "fees_bps": [30, 30]})
-        with mock.patch("validation.opportunity.recorded_agent_address",
+        with mock.patch("validation.opportunity.select_lender",
+                        return_value=types.SimpleNamespace(mode=0)), \
+             mock.patch("validation.opportunity.recorded_agent_address",
                         return_value="0x" + "22" * 20):
             result = validator.validate(opp, block_number=100)
         self.assertFalse(result.ok)

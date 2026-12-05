@@ -39,6 +39,8 @@ validation; batch execution is not a weaker alternative):
 """
 from __future__ import annotations
 
+from typing import NamedTuple
+
 from web3 import Web3
 from eth_abi import encode
 from eth_abi.packed import encode_packed
@@ -64,6 +66,88 @@ MIN_EXECUTION_PROFIT_USD = 0.0
 
 # EIP-1559 base fee multiplier — pays 120% of current base fee as ceiling
 BASE_FEE_MULTIPLIER = 1.2
+
+# DSS-WO-ENG-018 WS-C: the ONE builder-tip policy. The executor used to keep
+# this map privately; canonical economics must price the SAME tip the
+# transaction will pay (Exec.sol pays it ONLY on the WETH-profit path —
+# _processProfit withdraws WETH and pays profit × builderFeeBps / 10000 to
+# block.coinbase; non-WETH profits transfer whole to the owner). The
+# competition percentages themselves are UNCHANGED (10%/20%/30% — any change
+# requires Coordinator approval); ENG-018 only makes their economic cost
+# visible in net profitability.
+BUILDER_TIP_BPS_BY_COMPETITION = {"low": 1000, "medium": 2000, "high": 3000}
+DEFAULT_BUILDER_TIP_BPS = 1000
+
+
+def builder_tip_bps_for(competition_level: object) -> int:
+    """Builder tip in basis points for an opportunity's competition level.
+
+    The same policy the executor applies at construction time — economics and
+    transaction must agree on the tip (DSS-WO-ENG-018 WS-C)."""
+    level = str(getattr(competition_level, "value", competition_level) or "").lower()
+    return BUILDER_TIP_BPS_BY_COMPETITION.get(level, DEFAULT_BUILDER_TIP_BPS)
+
+
+# DSS-WO-ENG-018 WS-A.6: conservative priority-fee floor used ONLY when the
+# RPC's eth_maxPriorityFeePerGas lookup fails — never zero (a zero priority
+# tip must not silently become the expected fee basis), capped downstream by
+# the chain policy validation. Documented instead of invented-in-silence.
+PRIORITY_FEE_FLOOR_WEI = Web3.to_wei(2, "gwei")
+
+
+class FeeEnvelope(NamedTuple):
+    """EIP-1559 fee envelope with the expected/worst-case distinction made
+    explicit (DSS-WO-ENG-018 WS-A.6):
+
+    * ``effective_gas_price_wei`` — the defensible CURRENT expected
+      expenditure price (base fee + priority fee); canonical economics use
+      THIS as the ordinary gas-price estimate.
+    * ``max_fee_per_gas_wei`` — the worst-case exposure ceiling sent as
+      ``maxFeePerGas``; it is a bound, not the ordinary expected cost, and is
+      never substituted into expected economics without reason.
+    """
+    base_fee_wei: int
+    priority_fee_wei: int
+    effective_gas_price_wei: int
+    max_fee_per_gas_wei: int
+
+
+def estimate_fee_envelope(w3: Web3) -> FeeEnvelope | None:
+    """Resolve the current EIP-1559 fee envelope, or ``None`` when no
+    defensible fee basis exists.
+
+    A total failure (no base fee AND no legacy gas price) returns ``None`` —
+    callers must fail closed (gas economics UNRESOLVED, no transaction
+    built), never treat gas as free. A priority-fee lookup failure alone
+    falls back to the documented floor above so the expected price stays
+    defensible and non-zero.
+    """
+    try:
+        latest = w3.eth.get_block("latest")
+        base_fee = latest.get("baseFeePerGas")
+        if base_fee is None:
+            base_fee = w3.eth.gas_price
+        base_fee = int(base_fee)
+        if base_fee <= 0:
+            return None
+    except Exception:
+        return None
+    try:
+        profile = profile_for(int(w3.eth.chain_id))
+        if profile.chain_id == 324:
+            priority_fee = 0
+        else:
+            priority_fee = int(w3.eth.max_priority_fee)
+    except Exception:
+        priority_fee = int(PRIORITY_FEE_FLOOR_WEI)
+    if priority_fee < 0:
+        priority_fee = 0
+    return FeeEnvelope(
+        base_fee_wei=base_fee,
+        priority_fee_wei=priority_fee,
+        effective_gas_price_wei=base_fee + priority_fee,
+        max_fee_per_gas_wei=int(base_fee * BASE_FEE_MULTIPLIER) + priority_fee,
+    )
 
 
 # ── Transaction policy (the construction boundary) ──────────────────────────
@@ -332,19 +416,29 @@ def build_execute_tx(
 
     Returns:
         Unsigned transaction dict ready for signing.
+
+    DSS-WO-ENG-018 WS-A.6: the fee envelope comes from the shared
+    ``estimate_fee_envelope`` helper — ``maxFeePerGas`` stays the worst-case
+    exposure ceiling, and the same envelope's ``effective_gas_price_wei``
+    (base + priority) is what canonical economics use as the EXPECTED price.
+    A total fee-basis failure raises ``ExecutionRefused`` (fail closed: no
+    transaction is built on a zero or invented fee basis).
     """
-    profile = profile_for(int(w3.eth.chain_id))
-    latest = w3.eth.get_block("latest")
-    base_fee = latest.get("baseFeePerGas", w3.eth.gas_price)
-    block_number = latest.get("number", w3.eth.block_number) + 1
-    if profile.chain_id == 324:
-        priority_fee = 0
-    else:
-        try:
-            priority_fee = int(w3.eth.max_priority_fee)
-        except Exception:
-            priority_fee = Web3.to_wei(2, "gwei")
-    max_fee = int(base_fee * BASE_FEE_MULTIPLIER) + priority_fee
+    envelope = estimate_fee_envelope(w3)
+    if envelope is None:
+        raise ExecutionRefused(
+            "fee envelope unavailable: no base fee and no legacy gas price "
+            "could be resolved — refusing to build a transaction without a "
+            "defensible fee basis (DSS-WO-ENG-018 WS-A)"
+        )
+    base_fee = envelope.base_fee_wei
+    priority_fee = envelope.priority_fee_wei
+    max_fee = envelope.max_fee_per_gas_wei
+    try:
+        latest = w3.eth.get_block("latest")
+        block_number = latest.get("number", w3.eth.block_number) + 1
+    except Exception:
+        block_number = w3.eth.block_number + 1
 
     # The authoritative Exec contract (Dannyednut/EVM @ 898fe82f) exposes a
     # single swap entrypoint; the retired variant's swapFast was removed.
@@ -491,8 +585,15 @@ def is_profitable_after_gas(
     gas_cost_usd: float,
     min_profit_usd: float = MIN_EXECUTION_PROFIT_USD,
 ) -> bool:
-    """
-    Return True if profit_wei exceeds gas cost + minimum threshold.
+    """Return True if profit_wei exceeds gas cost + minimum threshold.
+
+    DSS-WO-ENG-018 WS-D: this gate is now a thin wrapper over the ONE
+    canonical net-profit calculation (``ExecutionEconomics``) instead of a
+    second independent subtraction. Unsafe assumptions removed:
+      * an unknown profit-token price is UNRESOLVED evidence — the gate
+        fails closed (False) instead of silently pricing the token at the
+        chain's native price (the old ``or NATIVE_PRICE_USD``);
+      * unknown token decimals fail closed instead of assuming 18.
 
     Args:
         profit_wei:    Expected profit in token_in base units.
@@ -500,14 +601,29 @@ def is_profitable_after_gas(
         gas_cost_usd:  Estimated gas cost in USD.
         min_profit_usd: Minimum net profit in USD required.
     """
-    from tvl import token_decimals
+    from tvl import token_decimals_or_none, token_price
+    from optimizer.execution_economics import ExecutionEconomics
     try:
-        decimals  = token_decimals(token_in)
-        price     = token_price(token_in) or NATIVE_PRICE_USD
-        profit_usd = (profit_wei / 10 ** decimals) * price
-        net        = profit_usd - gas_cost_usd
-        if net < min_profit_usd:
-            log.debug(f"Profit gate: net=${net:.4f} < min=${min_profit_usd:.2f}")
+        decimals = token_decimals_or_none(token_in)
+        price = token_price(token_in)
+        if not decimals or decimals <= 0 or not price or price <= 0:
+            log.debug(
+                "Profit gate unresolved: token price/decimals unavailable "
+                "for %s — fail closed (no native-price assumption)",
+                token_in[:10],
+            )
+            return False
+        # Convert the USD gas cost into the profit token's base units with
+        # the SAME price evidence, then let ExecutionEconomics do the
+        # canonical net arithmetic exactly once.
+        gas_cost_token = int(round((gas_cost_usd / price) * (10 ** decimals)))
+        economics = ExecutionEconomics(
+            gross_profit_wei=max(0, int(profit_wei)),
+            gas_cost_wei=max(0, gas_cost_token),
+        )
+        net_usd = (economics.deterministic_net_wei / (10 ** decimals)) * price
+        if net_usd < min_profit_usd:
+            log.debug(f"Profit gate: net=${net_usd:.4f} < min=${min_profit_usd:.2f}")
             return False
         return True
     except Exception as e:

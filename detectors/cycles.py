@@ -16,7 +16,7 @@ from detectors.base import BaseDetector
 from logger import Opportunity, OppType
 from routing import ArbKind
 from graph import ArbitrageCycle
-from config import get_chain, NATIVE_PRICE_USD, MIN_PROFIT_USD, DEFAULT_GAS_UNITS
+from config import get_chain, NATIVE_PRICE_USD, DEFAULT_GAS_UNITS
 from tvl import token_price, profit_in_best_unit, token_decimals
 from log import get_logger
 from utils.multicall3 import multicall3_batch_yieldOut, multicall3_batch_quote_v3
@@ -137,6 +137,8 @@ class CycleDetector(BaseDetector):
             return []
 
         # Cache gas price once per block — avoid 1 RPC call per cycle
+        # DSS-WO-ENG-018 WS-A/WS-D: on a gas-price lookup failure the cache
+        # holds (None, None) — gas economics are UNRESOLVED, never zero-cost.
         if self._cached_gas_block != block_number:
             self._cached_gas_usd, self._cache_gas_wei = self._estimate_gas_usd()
             self._cached_gas_block = block_number
@@ -273,13 +275,23 @@ class CycleDetector(BaseDetector):
             # For the USD filter, we map the nominal $10 profit to USD.
             profit_usd = profit_value if profit_unit == "USD" else 0
             gas_multiplier = 0.5 * len(raw_cycle.pools)
-            gas_usd = gas_usd * gas_multiplier
-            gas_wei = int(gas_wei * gas_multiplier) if root_token == get_chain().wrapped_native else 0
-            net_profit_usd=(profit_usd - gas_usd) if (profit_usd and via_contract) else profit_usd
-
-            if net_profit_usd is not None and net_profit_usd < MIN_PROFIT_USD:
-                log.debug(f"Net profit {net_profit_usd} is less than {MIN_PROFIT_USD}")
-                continue
+            # DSS-WO-ENG-018 WS-A: gas economics may be UNRESOLVED (a
+            # gas-price lookup failure returns None, never zero). A None
+            # estimate must not crash the multiplier math below and must
+            # never be treated as a free execution.
+            gas_usd = gas_usd * gas_multiplier if gas_usd is not None else None
+            gas_wei = int(gas_wei * gas_multiplier) if (gas_wei and root_token == get_chain().wrapped_native) else 0
+            # Informational detector-stage net figure: a NOMINAL probe's
+            # profit minus a FULL-TRADE gas approximation. DSS-WO-ENG-018
+            # WS-A: this heuristic must not act as a final
+            # execution-profitability gate — a $10 probe charged the final
+            # trade's gas used to discard genuinely profitable larger
+            # trades. The gross/viability screens below (positive contract
+            # quote, % return constraint) stay; the authoritative
+            # minimum-net-profit decision is the canonical economics
+            # enrichment (optimizer.opportunity_economics.enrich) made on
+            # execution-grade evidence.
+            net_profit_usd=(profit_usd - gas_usd) if (profit_usd and gas_usd is not None and via_contract) else profit_usd
 
             # Since the First Layer is just proving viability, we evaluate the % return
             # A $1 profit on a $10 input tells us the path has exactly a 10% return constraint.
@@ -354,6 +366,12 @@ class CycleDetector(BaseDetector):
                     "profit_wei":         token_profit_raw,
                     "profit_unit":        profit_unit,
                     "gas_units":          DEFAULT_GAS_UNITS * gas_multiplier,
+                    # DSS-WO-ENG-018 WS-A: detector gas evidence availability.
+                    # False = the gas-price lookup failed this block; the
+                    # detector kept gross/viability screening only and the
+                    # canonical economics must treat gas as UNRESOLVED
+                    # (fail closed), never as free execution.
+                    "detector_gas_estimated": gas_usd is not None,
                     # ESTIMATED GAS COST, denominated in tokenIn base units
                     # ONLY because it is forced to 0 unless the root (borrowed)
                     # token IS the chain's wrapped native — native wei and

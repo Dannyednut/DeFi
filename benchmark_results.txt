@@ -1,0 +1,80 @@
+DSS-WO-MI-102B-R1A2 §1 benchmark — scheduled pair checks measured, recovery bounded
+repo_root=/home/z/my-project/repos/DeFi
+config: additional_pair_limit=24 max_pair_checks=30 refresh_interval_blocks=50 max_seed_pools=36 max_new_pool_seeds_per_pass=24 scheduled_seeds_per_slice=[1, 2]
+
+--- scenario A: steady-state scheduled batch | graph=1,999 pools | pairs=1,962 | build=0.1s | seeds_per_slice=1 ---
+  universe: pools_scanned=400 unique_pairs_considered=400 anchor_pairs=6 additional_pairs=24 total_pair_checks=30 (selected pair KEYS) venues_retrieved=48 seed_pools_selected=24 selection_build_ms=n/a
+  startup (R1A1 §4 definitions): startup_ms=1.786 (UNIVERSE REFRESH only) | pair_check_ms=0.085 (scheduled CrossProtocolDetector wall, batch start + retries) | total_ms_incl_startup=83.289 = startup + pair-check + slice costs, each counted exactly once (first whole-invocation wall=7.0 ms; event-free block: the reactive cross-protocol detector is not invoked, the scheduled stage checks anchors + supplementary pairs)
+  ACTUAL scheduled pair checks (R1A2 §1, proxy-measured): 30 all_edges_for_pair() calls in the batch-start invocation (graph-lookup wall 0.03 ms total, median 0.00 / max 0.00 ms per call) | within the 30-pair budget: YES | anchor pairs actually checked: 6/6
+  batch: seeds_total=24 slices=24 processed=24 skipped=0 deduped=0 complete=True failed=False pair_checks_ok=True anchor_stage_covered=True
+  WHOLE-invocation wall ms (engine.process(): reactive path + scheduled work, includes universe refresh + pair checks on the first invocation): median=2.3 p95=7.0 max=24.2
+  scheduled-slice wall ms (engine summary; cycle-search work only, excludes startup and pair checks): median=2.3 p95=6.0 max=24.2
+  per-find_cycles call ms: n=24 median=2.3 p95=6.0 max=24.1
+  total WHOLE-invocation wall: 0.08s over 24 invocations | engine-accounted batch cost (startup+pair+slices, once each): 0.08s (MI-102B single-pass baseline on this graph shape: 21.74s)
+  acceptance: whole-invocation max 0.02s (target <= ~2s; slice_size=1)
+
+--- scenario A: steady-state scheduled batch | graph=1,999 pools | pairs=1,962 | build=0.1s | seeds_per_slice=2 ---
+  universe: pools_scanned=400 unique_pairs_considered=400 anchor_pairs=6 additional_pairs=24 total_pair_checks=30 (selected pair KEYS) venues_retrieved=48 seed_pools_selected=24 selection_build_ms=n/a
+  startup (R1A1 §4 definitions): startup_ms=1.809 (UNIVERSE REFRESH only) | pair_check_ms=0.076 (scheduled CrossProtocolDetector wall, batch start + retries) | total_ms_incl_startup=82.535 = startup + pair-check + slice costs, each counted exactly once (first whole-invocation wall=7.0 ms; event-free block: the reactive cross-protocol detector is not invoked, the scheduled stage checks anchors + supplementary pairs)
+  ACTUAL scheduled pair checks (R1A2 §1, proxy-measured): 30 all_edges_for_pair() calls in the batch-start invocation (graph-lookup wall 0.03 ms total, median 0.00 / max 0.00 ms per call) | within the 30-pair budget: YES | anchor pairs actually checked: 6/6
+  batch: seeds_total=24 slices=12 processed=24 skipped=0 deduped=0 complete=True failed=False pair_checks_ok=True anchor_stage_covered=True
+  WHOLE-invocation wall ms (engine.process(): reactive path + scheduled work, includes universe refresh + pair checks on the first invocation): median=6.4 p95=9.6 max=24.4
+  scheduled-slice wall ms (engine summary; cycle-search work only, excludes startup and pair checks): median=5.7 p95=9.6 max=24.4
+  per-find_cycles call ms: n=24 median=2.3 p95=6.0 max=24.2
+  total WHOLE-invocation wall: 0.08s over 12 invocations | engine-accounted batch cost (startup+pair+slices, once each): 0.08s (MI-102B single-pass baseline on this graph shape: 21.74s)
+  acceptance: whole-invocation max 0.02s (target <= ~2s; slice_size=2)
+
+--- scenario A: steady-state scheduled batch | graph=19,999 pools | pairs=19,509 | build=1.6s | seeds_per_slice=1 ---
+  universe: pools_scanned=400 unique_pairs_considered=400 anchor_pairs=6 additional_pairs=24 total_pair_checks=30 (selected pair KEYS) venues_retrieved=50 seed_pools_selected=25 selection_build_ms=n/a
+  startup (R1A1 §4 definitions): startup_ms=21.719 (UNIVERSE REFRESH only) | pair_check_ms=0.174 (scheduled CrossProtocolDetector wall, batch start + retries) | total_ms_incl_startup=21676.405 = startup + pair-check + slice costs, each counted exactly once (first whole-invocation wall=1609.3 ms; event-free block: the reactive cross-protocol detector is not invoked, the scheduled stage checks anchors + supplementary pairs)
+  ACTUAL scheduled pair checks (R1A2 §1, proxy-measured): 30 all_edges_for_pair() calls in the batch-start invocation (graph-lookup wall 0.04 ms total, median 0.00 / max 0.01 ms per call) | within the 30-pair budget: YES | anchor pairs actually checked: 6/6
+  batch: seeds_total=25 slices=25 processed=25 skipped=0 deduped=0 complete=True failed=False pair_checks_ok=True anchor_stage_covered=True
+  WHOLE-invocation wall ms (engine.process(): reactive path + scheduled work, includes universe refresh + pair checks on the first invocation): median=73.9 p95=2892.7 max=2916.7
+  scheduled-slice wall ms (engine summary; cycle-search work only, excludes startup and pair checks): median=73.8 p95=2892.6 max=2916.6
+  per-find_cycles call ms: n=25 median=73.7 p95=2892.5 max=2916.6
+  total WHOLE-invocation wall: 21.69s over 25 invocations | engine-accounted batch cost (startup+pair+slices, once each): 21.68s (MI-102B single-pass baseline on this graph shape: 21.74s)
+  acceptance: whole-invocation max 2.92s (target <= ~2s; slice_size=1)
+
+--- scenario A: steady-state scheduled batch | graph=19,999 pools | pairs=19,509 | build=1.5s | seeds_per_slice=2 ---
+  universe: pools_scanned=400 unique_pairs_considered=400 anchor_pairs=6 additional_pairs=24 total_pair_checks=30 (selected pair KEYS) venues_retrieved=50 seed_pools_selected=25 selection_build_ms=n/a
+  startup (R1A1 §4 definitions): startup_ms=19.413 (UNIVERSE REFRESH only) | pair_check_ms=0.144 (scheduled CrossProtocolDetector wall, batch start + retries) | total_ms_incl_startup=21761.914 = startup + pair-check + slice costs, each counted exactly once (first whole-invocation wall=3166.3 ms; event-free block: the reactive cross-protocol detector is not invoked, the scheduled stage checks anchors + supplementary pairs)
+  ACTUAL scheduled pair checks (R1A2 §1, proxy-measured): 30 all_edges_for_pair() calls in the batch-start invocation (graph-lookup wall 0.03 ms total, median 0.00 / max 0.00 ms per call) | within the 30-pair budget: YES | anchor pairs actually checked: 6/6
+  batch: seeds_total=25 slices=13 processed=25 skipped=0 deduped=0 complete=True failed=False pair_checks_ok=True anchor_stage_covered=True
+  WHOLE-invocation wall ms (engine.process(): reactive path + scheduled work, includes universe refresh + pair checks on the first invocation): median=1646.9 p95=3197.4 max=3207.0
+  scheduled-slice wall ms (engine summary; cycle-search work only, excludes startup and pair checks): median=1646.8 p95=3197.3 max=3206.9
+  per-find_cycles call ms: n=25 median=72.1 p95=2879.0 max=2912.6
+  total WHOLE-invocation wall: 21.76s over 13 invocations | engine-accounted batch cost (startup+pair+slices, once each): 21.76s (MI-102B single-pass baseline on this graph shape: 21.74s)
+  acceptance: whole-invocation max 3.21s (target <= ~2s; slice_size=2)
+
+--- scenario B: cold-start registration burst | 20k graph + 1000 registrations (first 5 below the searchability TVL gate) ---
+  invocation 1: ring_pending_before=1000 ring_pending_after=976 seeds_processed_cumulative=1 priority_pending=0 wall_ms=1630.9
+  invocation 2: ring_pending_before=976 ring_pending_after=952 seeds_processed_cumulative=2 priority_pending=23 wall_ms=1621.0
+  invocation 3: ring_pending_before=952 ring_pending_after=951 seeds_processed_cumulative=3 priority_pending=24 wall_ms=1571.0
+  invocation 4: ring_pending_before=951 ring_pending_after=951 seeds_processed_cumulative=4 priority_pending=23 wall_ms=1571.7
+  invocation 5: ring_pending_before=951 ring_pending_after=950 seeds_processed_cumulative=5 priority_pending=24 wall_ms=1578.3
+  invocation 6: ring_pending_before=950 ring_pending_after=950 seeds_processed_cumulative=6 priority_pending=23 wall_ms=1569.5
+  invocation 7: ring_pending_before=950 ring_pending_after=949 seeds_processed_cumulative=7 priority_pending=24 wall_ms=1564.5
+  invocation 8: ring_pending_before=949 ring_pending_after=949 seeds_processed_cumulative=8 priority_pending=23 wall_ms=1590.5
+  invocation 9: ring_pending_before=949 ring_pending_after=948 seeds_processed_cumulative=9 priority_pending=24 wall_ms=1562.9
+  invocation 10: ring_pending_before=948 ring_pending_after=948 seeds_processed_cumulative=10 priority_pending=23 wall_ms=1565.7
+  invocation 11: ring_pending_before=948 ring_pending_after=947 seeds_processed_cumulative=11 priority_pending=24 wall_ms=1572.7
+  invocation 12: ring_pending_before=947 ring_pending_after=947 seeds_processed_cumulative=12 priority_pending=23 wall_ms=1568.3
+  registration-state partition (actual scheduler state, mutually exclusive):
+    searched_multiple_times: 0
+    searched_exactly_once: 12
+    pending_ring_backlog: 947
+    pending_staging: 0
+    pending_batch_main_seeds: 13
+    pending_batch_priority: 23
+    pending_retry_queue: 0
+    failed_after_retry_exhaustion: 0
+    filtered_ineligible: 5
+    dropped: 0
+  totals: received=1000 accounted=1000 handed_to_scheduler=53 waiting_in_graph_backlog=947 dropped=0 (expected 0, asserted)
+  (registrations still waiting in the graph backlog have NOT been handed to the scheduler yet; the full exactly-once drain proof over the whole backlog is the 1,000-pool regression in the test suite)
+--- scenario C: 20 touched pools on a mid-batch block (same graph state + touched set, two engines, identical production-equivalent detector sets) ---
+  combined reactive+scheduled-slice invocation: 16501.4 ms (batch active: True, slices=2)
+  reactive-only reference (scheduled_discovery=False, same graph state + touched set): 14882.5 ms / 14883.2 ms (two independent runs)
+  incremental scheduled slice cost (combined - reactive-only): ~1618.9 ms
+  ACTUAL pair calls (R1A2 §1): batch-start invocation 30 (event-free scheduled anchors+supplementary, within the 30-pair budget: YES) | measured block: incremental engine 6 (reactive anchors; scheduled stage already complete) vs reference engines 6/6 (reactive anchors) — identical reactive work in both engines
+  (reactive cost is the pre-existing touched-pool path, unchanged by R1/R1A/R1A1/R1A2)

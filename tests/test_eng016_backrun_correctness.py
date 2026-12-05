@@ -171,7 +171,7 @@ class TestMempoolExecutionPreparation(_EnabledExecutorTestMixin, unittest.TestCa
         consistently: result construction AND the contract minProfit."""
         result = self.executor.submit(_mempool_opp())
         self.assertIsNotNone(result)
-        self.assertTrue(result.success)
+        self.assertEqual(result.outcome, "submitted")  # WS-E: relay acceptance ≠ confirmed inclusion
         # The validated floor — not the raw quote — is the authoritative
         # profit value of the promoted candidate.
         self.assertEqual(result.profit_wei, VALIDATED_FLOOR_WEI)
@@ -269,14 +269,16 @@ class TestMempoolExecutionPreparation(_EnabledExecutorTestMixin, unittest.TestCa
                           return_value=sim) as sim_mock:
             result = self.executor.submit(_mempool_opp())
         self.assertIsNotNone(result)
-        self.assertTrue(result.success)
+        self.assertEqual(result.outcome, "submitted")  # WS-E: relay acceptance ≠ confirmed inclusion
         sim_mock.assert_called_once()
         # The contract guard is UNCHANGED: still the validated floor —
         # never gas_fee_wei * 1.2, never any other simulation figure.
         arb_data = self.build_tx.call_args.kwargs["arb_data"]
         self.assertEqual(arb_data["minProfit"], VALIDATED_FLOOR_WEI)
         # The gas-limit estimate IS refined from the measured gas_used.
-        self.assertEqual(self.build_tx.call_args.kwargs["gas_units"], 240_000)
+        # WS-A.5: the measured gas carries the documented GAS_MULTIPLIER
+        # margin (ceil(240_000 × 1.2)) on the LIMIT only — economics unchanged.
+        self.assertEqual(self.build_tx.call_args.kwargs["gas_units"], 288_000)
         # The validated floor remains the reported profit value.
         self.assertEqual(result.profit_wei, VALIDATED_FLOOR_WEI)
 
@@ -338,8 +340,11 @@ class TestSubmitOutcomeTaxonomyAndAudit(_EnabledExecutorTestMixin, unittest.Test
         self.assertEqual(self._audit_outcomes(), ["failed"])
 
     def test_successful_attempt_audits_success(self):
-        self.assertTrue(self.executor.submit(_mempool_opp()).success)
-        self.assertEqual(self._audit_outcomes(), ["success"])
+        # WS-E: the mocked relay acceptance is outcome="submitted" — its own
+        # distinct audit outcome, never conflated with confirmed success.
+        result = self.executor.submit(_mempool_opp())
+        self.assertEqual(result.outcome, "submitted")
+        self.assertEqual(self._audit_outcomes(), ["submitted"])
 
     def test_audit_failure_never_masks_outcome(self):
         """If the audit write itself fails, the actual execution outcome
@@ -347,7 +352,7 @@ class TestSubmitOutcomeTaxonomyAndAudit(_EnabledExecutorTestMixin, unittest.Test
         self.audit_mock.side_effect = OSError("disk full")
         result = self.executor.submit(_mempool_opp())
         self.assertIsNotNone(result)
-        self.assertTrue(result.success)
+        self.assertEqual(result.outcome, "submitted")  # WS-E: relay acceptance ≠ confirmed inclusion
         self.assertEqual(result.tx_hash, "0xabc")
 
     def test_disabled_switch_keeps_disabled_run_behaviour(self):

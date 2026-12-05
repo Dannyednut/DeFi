@@ -137,7 +137,7 @@ def test_mempool_backrun_pipeline_end_to_end(monkeypatch):
 
     with patch("optimizer.opportunity_economics.token_price",
                side_effect=lambda a: 1.0 if a.lower() in (USDC, DAI) else 2000.0), \
-         patch("optimizer.opportunity_economics.token_decimals", return_value=18):
+         patch("optimizer.opportunity_economics.token_decimals_or_none", return_value=18):
         enriched = enrich(tracker_opp, cfg=EconomicsConfig(execution_buffer_bps=300), native_price_usd=2000.0)
 
     assert enriched.metadata["economics_profitable"] is True

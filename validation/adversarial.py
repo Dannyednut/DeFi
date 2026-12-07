@@ -75,11 +75,10 @@ class AdversarialSimulator:
         transaction carries, so the simulation's economics match the real
         execution (Exec.sol pays the tip only on the WETH-profit path).
 
-        DSS-WO-ENG-018 WS-A: the quote evidence (optimal amountIn + the
-        validator's retention floor) is REUSED from the validator instead of
-        re-running ``yieldOut``. At the same enforced block the quote is a
-        pure view call — a re-quote adds one full EVM route execution and one
-        RPC round-trip without adding any evidence.
+        DSS-WO-ENG-018 WS-A: no ``yieldOut`` re-quote — the validated profit
+        floor and mode are REUSED from the validator. At the same enforced
+        block a re-quote is a pure view call and would add one full EVM route
+        execution and one RPC round-trip without adding any evidence.
         """
         if not self.contract:
             raise RuntimeError("no ArbExec configured")
@@ -91,18 +90,30 @@ class AdversarialSimulator:
                 "refuses to model an unvalidated lender mode (WS-B)"
             )
         mode = int(validated_mode)
-        amount_in = meta.get("quote_amount_in_raw")
         floor = meta.get("validated_profit_floor_wei")
-        if amount_in is None or not floor or int(floor) <= 0:
+        if not floor or int(floor) <= 0:
             raise RuntimeError(
-                "validated quote evidence missing (amount/floor) — the "
-                "adversarial simulation fails closed instead of re-deriving "
-                "an unvalidated amount"
+                "validated profit floor missing — the adversarial simulation "
+                "fails closed instead of deriving an unvalidated floor"
             )
+        # DSS-WO-ENG-018-R1 §R1-C: the candidate transaction uses the SAME
+        # amount-selection policy as the final mempool execution —
+        # ``amountIn = 0`` with the contract computing its optimal borrow at
+        # execution state (Exec.sol _determineBorrow). Inserting the
+        # validator's positive quote amount here would simulate a DIFFERENT
+        # amount-selection policy than the transaction actually submitted.
+        # The validated retention floor and the validated mode are reused;
+        # no quote call is added.
         from executor.builder import builder_tip_bps_for
-        fees = meta.get("fees_pip", [int(f * 100) for f in meta.get("fees_bps", [])])
+        from validation.route_evidence import route_fees_pip
+        fees = route_fees_pip(opp)
+        if fees is None:
+            raise RuntimeError(
+                "route fee evidence unavailable — the adversarial simulation "
+                "never invents fees (R1 §R1-B)"
+            )
         raw = (
-            int(amount_in), int(floor),
+            0, int(floor),
             [self.w3.to_checksum_address(t) for t in opp.tokens],
             [self.w3.to_checksum_address(p) for p in opp.pools],
             [int(x) for x in fees],

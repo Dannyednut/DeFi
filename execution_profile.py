@@ -41,14 +41,35 @@ PROFILES: dict[int, ChainExecutionProfile] = {
     137: ChainExecutionProfile(137, "polygon", MempoolModel.PUBLIC, True, False, False, False,
                                notes="Pending feeds are provider-local; private submission must be configured explicitly."),
     8453: ChainExecutionProfile(8453, "base", MempoolModel.SEQUENCER, True, False, False, False,
-                                notes="Do not model Base as an Ethereum public-mempool bundle network; use supported private orderflow when configured."),
+                                native_fee_model="opstack_l1_data_fee",
+                                notes="OP Stack (Ecotone+): the L1 data-availability fee is charged SEPARATELY from "
+                                      "L2 execution gas — receipt gasUsed/effectiveGasPrice cover L2 execution ONLY. "
+                                      "Preflight economics add GasPriceOracle.l1Fee(payload); confirmation adds the "
+                                      "l1Fee over the actual signed payload (DSS-WO-ENG-018-R1 §R1-E)."),
     42161: ChainExecutionProfile(42161, "arbitrum", MempoolModel.SEQUENCER, True, False, False, False,
-                                 notes="Sequencer ordering is distinct from Ethereum public mempool ordering."),
+                                 native_fee_model="arbitrum_l1_included",
+                                 notes="Nitro: eth_estimateGas and receipt gasUsed ALREADY include the L1 data "
+                                       "component (charged at the combined effectiveGasPrice). NodeInterface."
+                                       "gasEstimateComponents is used as reconciliation evidence only — the L1 "
+                                       "component is NEVER added a second time (DSS-WO-ENG-018-R1 §R1-E)."),
     324: ChainExecutionProfile(324, "zksync", MempoolModel.SEQUENCER, True, False, False, False,
-                               supports_replacement=True, notes="Era uses a sequencer; pending observations are not equivalent to Ethereum public mempool visibility."),
+                               supports_replacement=True, native_fee_model="zksync",
+                               notes="Era uses a sequencer; pending observations are not equivalent to Ethereum public mempool visibility."),
     11155111: ChainExecutionProfile(11155111, "sepolia", MempoolModel.PUBLIC, True, True, True, True,
                                     notes="Test network; private relay is for testing only."),
 }
+
+# Chain fee models (DSS-WO-ENG-018-R1 §R1-E): what the per-gas fee basis and
+# the receipt actually contain, per chain family.
+FEE_MODEL_EIP1559 = "eip1559"                    # L1-equivalent: gasUsed × effPrice is the COMPLETE fee
+FEE_MODEL_OPSTACK = "opstack_l1_data_fee"        # L2 gas + SEPARATE L1 data fee (GasPriceOracle)
+FEE_MODEL_ARBITRUM = "arbitrum_l1_included"      # gasUsed already includes L1 (NodeInterface reconciles)
+FEE_MODEL_ZKSYNC = "zksync"                      # bespoke pubdata pricing inside the fee (documented approximation)
+
+
+def fee_model_for(chain_id: int) -> str:
+    """The chain's fee accounting model — FAIL CLOSED on unreviewed chains."""
+    return profile_for(int(chain_id)).native_fee_model
 
 def profile_for(chain_id: int) -> ChainExecutionProfile:
     try:

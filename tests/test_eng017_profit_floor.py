@@ -98,6 +98,11 @@ def _opp(*, is_mempool: bool, token_in: str, floor: int | None = None,
         "validated_gas_units": 300_000,
         "validated_lender_mode": 1,
         "validated_lender": "pool_flash_swap",
+        "gas_price_wei": 102_000_000_000,
+        "gas_fee_envelope": {"base_fee_wei": 100_000_000_000, "priority_fee_wei": 2_000_000_000, "effective_gas_price_wei": 102000000000, "max_fee_per_gas_wei": 122_000_000_000},
+            # R1-D/§R1-F: canonical economics evidence + the approved fee envelope the
+            # final pre-sign re-check consumes.
+            "execution_economics": {"gross_profit_token": 1000000000000000000, "gas_cost_token": 0, "flashloan_fee_token": 0, "protocol_cost_token": 0, "builder_tip_token": 0, "builder_tip_bps": 0, "builder_tip_paid_path": False, "execution_buffer_token": 0, "deterministic_net_token": 1000000000000000000, "gas_units": 300000, "gas_units_source": "validated", "gas_price_wei": 102000000000, "gas_price_basis": "expected_effective_eip1559", "gas_cost_native_wei": 0, "fee_model": "eip1559", "l1_data_fee_wei": 0, "l1_data_fee_source": "none_no_separate_l1_component", "native_price_usd": 3000.0, "native_price_source": "oracle", "profit_token_decimals": 18, "profit_token_price_usd": 1000000000000000.0, "net_profit_usd": 0.0},
         "economics_profitable": True,
     }
     if floor is not None:

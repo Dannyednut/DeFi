@@ -193,6 +193,31 @@ class PendingOpportunity:
             supported, reason = execution_capability(protocols)
         except Exception:
             reason = "execution capability unavailable"
+
+        # DSS-WO-ENG-018-R1 §R1-B: normalize the actual route fee data ONCE,
+        # here at candidate creation, into the representation Exec.sol
+        # expects. ``self.fees`` comes from the graph cycle in basis points;
+        # ``fees_pip`` (bps × 100) is the array ArbData carries into
+        # yieldOut()/swap(). Evidence is never invented: when the fee list is
+        # missing, has the wrong length for the route, or holds non-positive
+        # entries, the normalized arrays are stamped as INVALID and the
+        # validator's fail-closed precheck rejects the candidate — no empty
+        # fee array is ever defaulted for a route with pools.
+        fees_bps: list[int] = []
+        fees_pip: list[int] = []
+        route_fee_evidence = "missing"
+        if self.fees:
+            route_fee_evidence = "invalid"
+            try:
+                candidate_bps = [int(f) for f in self.fees]
+                if (len(candidate_bps) == len(self.arb_pools)
+                        and all(f > 0 for f in candidate_bps)):
+                    fees_bps = candidate_bps
+                    fees_pip = [f * 100 for f in candidate_bps]
+                    route_fee_evidence = "ok"
+            except (TypeError, ValueError):
+                route_fee_evidence = "invalid"
+
         return Opportunity(
             opp_type=opp_type, chain_id=chain_id, arb_kind=ArbKind.BACKRUN, block_number=block_number,
             timestamp=self.pending_seen_at, tokens=self.arb_tokens, pools=self.arb_pools, fees=self.fees,
@@ -210,6 +235,12 @@ class PendingOpportunity:
                 "execution_supported": supported,
                 "execution_reason": reason,
                 "protocols": protocols,
+                # DSS-WO-ENG-018-R1 §R1-B: the ONE normalized route fee
+                # evidence — same ordered array for validation, adversarial
+                # simulation and construction.
+                "fees_bps": fees_bps,
+                "fees_pip": fees_pip,
+                "route_fee_evidence": route_fee_evidence,
                 "trigger_tx": self.trigger_tx_hash,
                 "discovery_source": "mempool_backrun",
             }

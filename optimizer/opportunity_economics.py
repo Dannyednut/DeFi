@@ -1,12 +1,20 @@
 """Attach conservative execution economics to Opportunity objects.
 
-DSS-WO-ENG-018: this module is the canonical economics boundary. Costs are
-accounted EXACTLY ONCE, in the profit token's own base units:
+DSS-WO-ENG-018 + R1: this module is the canonical economics boundary. Costs
+are accounted EXACTLY ONCE, in the profit token's own base units:
 
-  * gas       — execution-grade estimate (``validated_gas_units``) × the
+  * gas       — execution-grade estimate for the transaction actually being
+                built (R1 §R1-D: the ADVERSARIAL measurement of the actual
+                mode when present, else the validated exact-tx estimate,
+                else — stamped as a heuristic — the detector figure) × the
                 EXPECTED effective gas price (EIP-1559 base + priority, from
                 the shared fee envelope) — never the maxFeePerGas ceiling,
                 never zero;
+  * L1 data fee — chain-model aware (R1 §R1-E): OP Stack chains add
+                ``GasPriceOracle.l1Fee(payload)`` ONCE (the receipt covers
+                L2 execution only); Arbitrum's estimate/receipt already
+                include the L1 component (never added twice); an
+                unestablishable L1 fee leaves economics unresolved;
   * builder tip — the SHARED policy tip (``builder_tip_bps_for``), accounted
                 ONLY where the contract pays it (Exec.sol `_processProfit`
                 withdraws WETH and pays ``profit × bps / 10000`` to
@@ -14,29 +22,36 @@ accounted EXACTLY ONCE, in the profit token's own base units:
                 owner);
   * flash-loan fee — mode 0 repays ``amounts[0] + feeAmounts[0]`` while the
                 mode-0 ``yieldOut`` quote does NOT deduct the Balancer fee,
-                so the fee is added exactly once from live Vault evidence;
-                an unresolvable fee leaves economics UNRESOLVED (no assumed
-                zero). Mode 1's first-pool repayment is already modelled
-                inside the mode-1 ``yieldOut`` (debt) and is NOT deducted
-                again;
+                so the fee is added exactly once from live
+                ProtocolFeesCollector evidence with the Vault's EXACT integer
+                floor arithmetic (R1 §R1-A — no floats); an unresolvable fee
+                leaves economics UNRESOLVED (no assumed zero). Mode 1's
+                first-pool repayment is already modelled inside the mode-1
+                ``yieldOut`` (debt) and is NOT deducted again;
   * AMM fees  — already inside the gross profit (the contract quote nets
                 pool fees); never subtracted again here.
 
 WS-D: missing price, decimals or gas price make economics UNRESOLVED — the
 candidate stays visible in research/shadow evidence with an explicit status,
 but is never treated as execution-ready and never silently priced with a
-native-token or 18-decimal assumption.
+native-token or 18-decimal assumption (a KNOWN zero-decimal token is
+legitimate evidence, R1 §R1-G).
+
+R1 §R1-G: the native-token USD valuation comes from the CURRENT price-oracle
+evidence for the chain's wrapped-native asset — not from a static configured
+value. An unestablishable native price leaves economics unresolved.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Iterable
 
-from config import NATIVE_PRICE_USD, get_chain
+from config import get_chain
 from tvl import token_price, token_decimals_or_none
 from logger import Opportunity
 from optimizer.execution_economics import ExecutionEconomics
-from executor.builder import builder_tip_bps_for
+from executor.builder import builder_tip_bps_for, fee_model_for
+from execution_profile import FEE_MODEL_OPSTACK
 
 @dataclass(frozen=True)
 class EconomicsConfig:
@@ -60,7 +75,16 @@ def _mark_unresolved(opp: Opportunity, meta: dict, reason: str) -> Opportunity:
 
 
 def enrich(opp: Opportunity, *, cfg: EconomicsConfig | None = None,
-           native_price_usd: float = NATIVE_PRICE_USD) -> Opportunity:
+           native_price_usd: "float | None" = None) -> Opportunity:
+    """Attach canonical economics.
+
+    ``native_price_usd`` (R1 §R1-G): ``None`` — the production default —
+    resolves the native-token valuation from the CURRENT price-oracle
+    evidence for the chain's wrapped-native asset (unresolvable → economics
+    UNRESOLVED, never an assumed USD price). An explicit value is a
+    documented override used only by deterministic tests; production callers
+    must not pass the static configured default.
+    """
     cfg = cfg or EconomicsConfig()
     meta = dict(opp.metadata or {})
     # Missing-vs-invalid (DSS-WO-ENG-017 §2): dict.get(key, default) only
@@ -90,10 +114,12 @@ def enrich(opp: Opportunity, *, cfg: EconomicsConfig | None = None,
             "gas price unavailable — gas cost cannot be established (never zero-cost)",
         )
 
-    # ── Profit-token decimals and price (WS-D) ───────────────────────────────
+    # ── Profit-token decimals and price (WS-D / R1 §R1-G) ────────────────────
     profit_token = meta.get("root_token") or (opp.tokens[0] if opp.tokens else "")
     p_decimals = token_decimals_or_none(profit_token) if profit_token else None
-    if not p_decimals or p_decimals <= 0:
+    # A KNOWN zero-decimal token is legitimate evidence (R1 §R1-G): only an
+    # ABSENT (None) or malformed decimal count is unknown evidence.
+    if p_decimals is None or p_decimals < 0:
         return _mark_unresolved(
             opp, meta,
             f"profit-token decimals unknown for {profit_token[:10]} — no assumed 18",
@@ -105,46 +131,95 @@ def enrich(opp: Opportunity, *, cfg: EconomicsConfig | None = None,
             f"profit-token price unknown for {profit_token[:10]} — no native-price assumption",
         )
 
-    # ── Gas units (WS-A.3/WS-A.4) ─────────────────────────────────────────────
-    # Execution-grade evidence first: the validator's estimate_gas of the
-    # exact transaction at the VALIDATED lender mode (or the adversarial
-    # measurement of that same mode). Detector heuristics are stamped as
-    # such and are never presented as execution-grade estimates.
-    gas_units_source = "validated"
-    if "validated_gas_units" in meta:
-        gas_units = int(meta["validated_gas_units"] or 0)
+    # ── Native-token valuation (R1 §R1-G) ─────────────────────────────────────
+    # CURRENT oracle evidence for the chain's wrapped-native asset — never a
+    # static configured USD value.
+    try:
+        chain = get_chain(int(getattr(opp, "chain_id", 0) or 0))
+        weth = (chain.wrapped_native or "").lower() if chain else ""
+    except Exception:
+        chain, weth = None, ""
+    if native_price_usd is not None:
+        native_price = float(native_price_usd)
+        native_price_source = "explicit_override"
+    elif weth:
+        native_price = token_price(weth)
+        native_price_source = f"oracle:{weth[:10]}"
+        if not native_price or native_price <= 0:
+            return _mark_unresolved(
+                opp, meta,
+                "current native-token price unavailable — gas conversion "
+                "cannot be established (no assumed USD price, R1 §R1-G)",
+            )
+    else:
+        return _mark_unresolved(opp, meta, "chain wrapped-native asset unknown — native valuation unresolved")
+
+    # ── Gas units (WS-A.3/WS-A.4 / R1 §R1-D) ──────────────────────────────────
+    # Execution-grade evidence FOR THE TRANSACTION BEING BUILT: the executor
+    # uses the adversarial measurement of the actual mode for its gas LIMIT,
+    # so canonical economics use the same evidence first. Detector heuristics
+    # are stamped as such and are never presented as execution-grade.
+    if meta.get("adversarial_gas_units"):
+        gas_units = int(meta["adversarial_gas_units"])
+        gas_units_source = "adversarial_simulation"
+    elif meta.get("validated_gas_units"):
+        gas_units = int(meta["validated_gas_units"])
+        gas_units_source = "validated"
     elif meta.get("gas_units") is not None:
         gas_units = int(meta["gas_units"] or 0)
         gas_units_source = "detector_heuristic"
     else:
         return _mark_unresolved(opp, meta, "no gas-unit estimate available")
 
-    gas_native_wei = max(0, gas_units) * max(0, gas_price_wei)
+    # ── L1 data-availability fee (R1 §R1-E) ───────────────────────────────────
+    # Chain-model aware: OP Stack chains add the GasPriceOracle-derived fee
+    # ONCE (receipt covers L2 execution only); Arbitrum's estimate/receipt
+    # already include the L1 component (never added twice); EIP-1559 chains
+    # have none. An unestablishable L1 fee on a chain that HAS one leaves
+    # economics unresolved.
+    fee_model = fee_model_for(int(getattr(opp, "chain_id", 0) or 0))
+    l1_data_fee_wei = 0
+    l1_data_fee_source = "none_no_separate_l1_component"
+    if fee_model == FEE_MODEL_OPSTACK:
+        if meta.get("l1_data_fee_unresolved"):
+            return _mark_unresolved(
+                opp, meta,
+                "L1 data-availability fee cannot be established (GasPriceOracle "
+                "unavailable) — the complete fee is unknown, economics unresolved",
+            )
+        if "l1_data_fee_wei" not in meta:
+            return _mark_unresolved(
+                opp, meta,
+                "L1 data-availability fee evidence missing for an OP Stack "
+                "candidate — economics unresolved (R1 §R1-E)",
+            )
+        l1_data_fee_wei = int(meta["l1_data_fee_wei"] or 0)
+        if l1_data_fee_wei < 0:
+            return _mark_unresolved(opp, meta, "invalid L1 data-fee evidence")
+        l1_data_fee_source = "gas_price_oracle_route_calldata"
+
+    gas_native_wei = max(0, gas_units) * max(0, gas_price_wei) + max(0, l1_data_fee_wei)
     # Convert native gas cost into the profit token's own base units so it
     # can be combined with the other cost fields below, which are already
     # denominated in the profit token (not the chain's native currency).
-    gas_token = int((gas_native_wei / 1e18) * native_price_usd / max(p_price, 1e-18) * (10 ** p_decimals))
+    gas_token = int((gas_native_wei / 1e18) * native_price / max(p_price, 1e-18) * (10 ** p_decimals))
 
     # ── Builder tip (WS-C) ────────────────────────────────────────────────────
     # The contract pays the tip ONLY on the WETH-profit path; the tip is the
     # SAME policy bps the transaction construction carries. Accounted exactly
     # once, here in token base units (profit token == WETH → same unit).
-    try:
-        chain = get_chain(int(getattr(opp, "chain_id", 0) or 0))
-        weth = (chain.wrapped_native or "").lower() if chain else ""
-    except Exception:
-        weth = ""
     tip_paid_path = bool(profit_token and weth and profit_token.lower() == weth)
     tip_bps = builder_tip_bps_for(opp.competition_level)
     tip = (gross_token * tip_bps // 10_000) if tip_paid_path else 0
 
-    # ── Flash-loan fee (WS-C) ────────────────────────────────────────────────
+    # ── Flash-loan fee (WS-C / R1 §R1-A) ─────────────────────────────────────
     # Mode 0: Exec.sol repays amounts[0] + feeAmounts[0]; the mode-0
     # yieldOut quote does not deduct the Balancer fee → add it EXACTLY ONCE
-    # from live Vault evidence (stamped by the engine). An unresolvable fee
-    # fails closed — no assumed zero fee. Mode 1: the first-pool repayment
-    # is already modelled inside the mode-1 yieldOut debt — never deducted
-    # again, and no external lender fee exists.
+    # from live ProtocolFeesCollector evidence (WAD integer) with the Vault's
+    # EXACT floor arithmetic. An unresolvable fee fails closed — no assumed
+    # zero fee. Mode 1: the first-pool repayment is already modelled inside
+    # the mode-1 yieldOut debt — never deducted again, and no external
+    # lender fee exists.
     loan = 0
     flashloan_fee_source = "none_mode1_no_external_lender"
     mode = meta.get("validated_lender_mode")
@@ -158,17 +233,17 @@ def enrich(opp: Opportunity, *, cfg: EconomicsConfig | None = None,
                 "Balancer flash-loan fee unresolved — a candidate is never "
                 "marked economically executable on an assumed zero fee",
             )
-        pct_raw = meta.get("balancer_flash_loan_fee_pct")
-        if pct_raw is None:
+        fee_wad = meta.get("balancer_flash_loan_fee_wad")
+        if fee_wad is None:
             return _mark_unresolved(
                 opp, meta,
                 "Balancer flash-loan fee not established for a mode-0 "
                 "candidate — no assumed zero fee",
             )
         try:
-            fee_pct = float(pct_raw)
-            if fee_pct < 0:
-                raise ValueError("negative fee percentage evidence")
+            fee_wad = int(fee_wad)
+            if fee_wad < 0:
+                raise ValueError("negative fee evidence")
         except (TypeError, ValueError):
             return _mark_unresolved(opp, meta, "invalid Balancer fee evidence")
         amount_in = meta.get("quote_amount_in_raw")
@@ -177,8 +252,9 @@ def enrich(opp: Opportunity, *, cfg: EconomicsConfig | None = None,
                 opp, meta,
                 "borrow amount evidence missing — Balancer fee cannot be computed",
             )
-        loan = int(int(amount_in) * fee_pct)
-        flashloan_fee_source = "vault_fee_evidence"
+        from executor.lender import balancer_flash_loan_fee_amount
+        loan = balancer_flash_loan_fee_amount(int(amount_in), fee_wad)
+        flashloan_fee_source = "protocol_fees_collector_wad_evidence"
 
     protocol = int(meta.get("protocol_cost_token", meta.get("protocol_cost_wei", 0)))
     buffer = int(meta.get("execution_buffer_token", gross_token * cfg.execution_buffer_bps // 10_000))
@@ -224,6 +300,13 @@ def enrich(opp: Opportunity, *, cfg: EconomicsConfig | None = None,
         "gas_price_wei": gas_price_wei,
         "gas_price_basis": "expected_effective_eip1559",
         "gas_cost_native_wei": gas_native_wei,
+        # R1 §R1-E: chain fee-model evidence.
+        "fee_model": fee_model,
+        "l1_data_fee_wei": l1_data_fee_wei,
+        "l1_data_fee_source": l1_data_fee_source,
+        # R1 §R1-G: native valuation evidence.
+        "native_price_usd": native_price,
+        "native_price_source": native_price_source,
         "profit_token_decimals": p_decimals,
         "profit_token_price_usd": p_price,
         "net_profit_usd": opp.net_profit_usd,
@@ -235,5 +318,5 @@ def enrich(opp: Opportunity, *, cfg: EconomicsConfig | None = None,
 
 
 def enrich_many(opps: Iterable[Opportunity], *, cfg: EconomicsConfig | None = None,
-                native_price_usd: float = NATIVE_PRICE_USD) -> list[Opportunity]:
+                native_price_usd: "float | None" = None) -> list[Opportunity]:
     return [enrich(o, cfg=cfg, native_price_usd=native_price_usd) for o in opps]

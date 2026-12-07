@@ -48,6 +48,11 @@ class ValidationResult:
     amount_in_token: str = ""
     amount_in_mode: int | None = None
     quote_method: str = ""
+    # DSS-WO-ENG-018-R1 §R1-E: the EXACT swap calldata the validation
+    # simulated — the payload the OP Stack L1 data fee is estimated over in
+    # preflight economics (empty when validation did not reach the build
+    # stage).
+    route_calldata_hex: str = ""
     # Which validation stage failed when ok is False:
     # quote_encode | quote_call | profit_gate | tx_build | gas_estimate |
     # simulation_call. Empty on success.
@@ -112,6 +117,26 @@ class OpportunityValidator:
         if block_number is not None and latest_number != int(block_number):
             return self._reject(f"state moved from candidate block {block_number} to head {latest_number}")
         valid_until = context_block + 1
+
+        # DSS-WO-ENG-018-R1 §R1-B: fail closed when the per-pool fee or the
+        # per-pool protocol evidence an executable route NEEDS is absent or
+        # invalid. Fees are never invented and never defaulted to an empty
+        # array for a route with pools; protocol evidence is what the V2
+        # mismatch check below runs on — without it an executable route
+        # cannot be honestly assessed.
+        from validation.route_evidence import route_fee_evidence_status, route_protocol_evidence
+        fee_status = route_fee_evidence_status(opp)
+        if fee_status != "ok":
+            return self._reject(
+                f"route fee evidence {fee_status} for a {len(opp.pools)}-pool "
+                "route — failing closed, no fees are invented (R1 §R1-B)"
+            )
+        if route_protocol_evidence(opp) is None:
+            return self._reject(
+                "route protocol/version evidence missing — the V2 fee "
+                "consistency of an executable route cannot be established "
+                "(failing closed, R1 §R1-B)"
+            )
 
         # DSS-WO-ENG-018 WS-C: the pinned contract's V2 quote/swap math uses
         # the FIXED 997/1000 formula (Exec.sol _swap/yieldOut via
@@ -201,16 +226,25 @@ class OpportunityValidator:
                                 mode_attempts=tuple(mode_evidence))
 
     def _validate_mode(self, opp, sender, mode, lender, force_balancer, valid_until, context_block):
+        # DSS-WO-ENG-018-R1 §R1-B: the fee array comes from the ONE
+        # normalized route-fee evidence (validation/route_evidence) — the
+        # same ordered array the adversarial simulator and the final
+        # construction use. Missing/invalid evidence fails closed at the
+        # precheck above; a None here means an encoding failure, not fees.
+        from validation.route_evidence import route_fees_pip
+        fees_pip = route_fees_pip(opp)
         try:
             raw = (
                 0,
                 0,
                 [self.w3.to_checksum_address(t) for t in opp.tokens],
                 [self.w3.to_checksum_address(p) for p in opp.pools],
-                [int(x) for x in opp.metadata.get("fees_pip", [int(f * 100) for f in opp.metadata.get("fees_bps", [])])],
+                [int(x) for x in (fees_pip if fees_pip is not None else [])],
                 self.w3.to_checksum_address(opp.tokens[0]),
                 mode,
             )
+            if fees_pip is None:
+                raise ValueError("route fee evidence unavailable")
         except Exception as exc:
             # Encoding failure — the quote was never attempted.
             return ValidationResult(False, "execution_rejected", str(exc),
@@ -274,12 +308,18 @@ class OpportunityValidator:
         )
 
         # Stage 2 — transaction build. A failure here still carries the full
-        # quote evidence obtained above.
+        # quote evidence obtained above. DSS-WO-ENG-018-R1 §R1-D: the build
+        # carries the ACTUAL policy builder-tip bps (not a zero-tip
+        # estimate), so the gas estimate and the final simulation describe
+        # the same transaction that will be constructed — a zero-tip estimate
+        # cannot be made adequate by any margin (the tip is a real payment,
+        # not noise).
+        from executor.builder import builder_tip_bps_for
         try:
             tx_builder = self.contract.functions.swap(
                 ad_with_floor,
                 force_balancer,
-                0,  # validation deliberately excludes builder tip
+                builder_tip_bps_for(opp.competition_level),
                 valid_until,
             )
             tx = tx_builder.build_transaction({
@@ -320,17 +360,24 @@ class OpportunityValidator:
             "execution_simulated",
             validated_floor_wei=floor,
             gas_estimate=gas_estimate,
+            # DSS-WO-ENG-018-R1 §R1-E: the exact simulated calldata — the L1
+            # data-fee payload evidence for OP Stack preflight economics.
+            route_calldata_hex=tx.get("data") or "",
             **quote_evidence,
         )
 
     @staticmethod
     def _v2_fee_mismatch(opp) -> str:
         """Reject reason when a V2-family pool's configured fee differs from
-        the contract's fixed 997/1000 math; empty string when consistent (or
-        when no per-pool protocol/version evidence exists to establish the
-        V2 indices — the check never guesses)."""
+        the contract's fixed 997/1000 math; empty string when consistent.
+        Evidence comes from the ONE normalized route-fee array (R1 §R1-B) and
+        BOTH per-pool protocol and version lists — a V2 index is identified
+        by either; the check never guesses."""
+        from validation.route_evidence import route_fees_pip
+        fees_pip = route_fees_pip(opp)
+        if fees_pip is None:
+            return ""
         meta = opp.metadata or {}
-        fees_bps = meta.get("fees_bps") or []
         protocols = meta.get("protocols") or []
         versions = meta.get("versions") or []
 
@@ -345,11 +392,10 @@ class OpportunityValidator:
             return False
 
         mismatched = []
-        for i, fee in enumerate(fees_bps):
-            try:
-                fee_bps = int(fee)
-            except (TypeError, ValueError):
-                continue
+        for i, fee_pip in enumerate(fees_pip):
+            # pip = bps × 100 exactly (the normalization is lossless), so
+            # pip // 100 recovers the basis-point value.
+            fee_bps = int(fee_pip) // 100
             is_v2 = False
             if i < len(protocols) and _is_v2(protocols[i]):
                 is_v2 = True
@@ -423,6 +469,9 @@ def validate_many(w3, opportunities: list, chain_id: int, *, block_number: int |
             meta["quote_amount_in_denomination"] = result.amount_in_token or None
             meta["quote_amount_in_mode"] = result.amount_in_mode
             meta["quote_method"] = result.quote_method or None
+            # DSS-WO-ENG-018-R1 §R1-E: exact validated calldata for the L1
+            # data-fee estimate (OP Stack preflight economics).
+            meta["route_calldata"] = result.route_calldata_hex or None
             meta["validation_mode_attempts"] = (
                 [dict(e) for e in result.mode_attempts] if result.mode_attempts else None
             )

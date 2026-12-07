@@ -310,8 +310,8 @@ class TestBalancerFeeExactlyOnce(unittest.TestCase):
         return _economics_opp(mode=0, extra={"quote_amount_in_raw": self.AMOUNT_IN, **(extra or {})})
 
     def test_fee_included_exactly_once(self):
-        out, econ = self._run(self._mode0({"balancer_flash_loan_fee_pct": "0.005"}))
-        self.assertEqual(econ["flashloan_fee_source"], "vault_fee_evidence")
+        out, econ = self._run(self._mode0({"balancer_flash_loan_fee_wad": 5_000_000_000_000_000}))
+        self.assertEqual(econ["flashloan_fee_source"], "protocol_fees_collector_wad_evidence")
         self.assertEqual(econ["flashloan_fee_token"], int(self.AMOUNT_IN * 0.005))
         gross, gas, tip, buffer = (econ["gross_profit_token"], econ["gas_cost_token"],
                                    econ["builder_tip_token"], econ["execution_buffer_token"])
@@ -319,8 +319,8 @@ class TestBalancerFeeExactlyOnce(unittest.TestCase):
                          gross - gas - tip - buffer - int(self.AMOUNT_IN * 0.005))
 
     def test_positive_fee_changes_the_economics_result(self):
-        _, zero = self._run(self._mode0({"balancer_flash_loan_fee_pct": "0.0"}))
-        _, with_fee = self._run(self._mode0({"balancer_flash_loan_fee_pct": "0.005"}))
+        _, zero = self._run(self._mode0({"balancer_flash_loan_fee_wad": 0}))
+        _, with_fee = self._run(self._mode0({"balancer_flash_loan_fee_wad": 5_000_000_000_000_000}))
         self.assertEqual(zero["flashloan_fee_token"], 0)
         self.assertGreater(zero["deterministic_net_token"], with_fee["deterministic_net_token"])
         self.assertEqual(zero["deterministic_net_token"] - with_fee["deterministic_net_token"],
@@ -430,6 +430,10 @@ class TestGasEvidenceAndMargin(unittest.TestCase, _ExecutorHarness):
             "validated_lender_mode": 1,
             "validated_lender": "pool_flash_swap",
             "gas_price_wei": 2_000_000_000,
+            "gas_fee_envelope": {"base_fee_wei": 100_000_000_000, "priority_fee_wei": 2_000_000_000, "effective_gas_price_wei": 102000000000, "max_fee_per_gas_wei": 122_000_000_000},
+                        # R1-D/§R1-F: canonical economics evidence + the approved fee envelope the
+                        # final pre-sign re-check consumes.
+                        "execution_economics": {"gross_profit_token": 3000000000000000000, "gas_cost_token": 0, "flashloan_fee_token": 0, "protocol_cost_token": 0, "builder_tip_token": 0, "builder_tip_bps": 0, "builder_tip_paid_path": False, "execution_buffer_token": 0, "deterministic_net_token": 3000000000000000000, "gas_units": 100000, "gas_units_source": "validated", "gas_price_wei": 102000000000, "gas_price_basis": "expected_effective_eip1559", "gas_cost_native_wei": 0, "fee_model": "eip1559", "l1_data_fee_wei": 0, "l1_data_fee_source": "none_no_separate_l1_component", "native_price_usd": 3000.0, "native_price_source": "oracle", "profit_token_decimals": 18, "profit_token_price_usd": 1000.0, "net_profit_usd": 0.0},
             "economics_profitable": True,
             "root_token": TOKEN_A,
         }
@@ -529,6 +533,7 @@ def _validation_opp(*, is_mempool: bool) -> Opportunity:
     opp.metadata = {
         "execution_supported": True,
         "fees_pip": [3000, 3000],
+        "protocols": ["uniswap_v3", "uniswap_v3"],
         "is_mempool": is_mempool,
         "arb_kind": ArbKind.BACKRUN.value if is_mempool else ArbKind.CYCLE.value,
     }
@@ -586,6 +591,7 @@ class TestLenderModeParity(unittest.TestCase):
             "validated_gas_units": 100_000,
             "validated_lender_mode": 1,
             "gas_price_wei": 2_000_000_000,
+            "gas_fee_envelope": {"base_fee_wei": 100000000000, "priority_fee_wei": 2000000000, "effective_gas_price_wei": 102000000000, "max_fee_per_gas_wei": 122000000000}, "execution_economics": {"gross_profit_token": 3000000000000000000, "gas_cost_token": 0, "flashloan_fee_token": 0, "protocol_cost_token": 0, "builder_tip_token": 0, "builder_tip_bps": 0, "builder_tip_paid_path": False, "execution_buffer_token": 0, "deterministic_net_token": 3000000000000000000, "gas_units": 100000, "gas_units_source": "validated", "gas_price_wei": 102000000000, "gas_price_basis": "expected_effective_eip1559", "gas_cost_native_wei": 0, "fee_model": "eip1559", "l1_data_fee_wei": 0, "l1_data_fee_source": "none_no_separate_l1_component", "native_price_usd": 3000.0, "native_price_source": "oracle", "profit_token_decimals": 18, "profit_token_price_usd": 1000.0, "net_profit_usd": 0.0},
             "economics_profitable": True,
             "root_token": TOKEN_A,
         }
@@ -605,6 +611,10 @@ class TestLenderModeParity(unittest.TestCase):
             "validated_gas_units": 100_000,
             "validated_lender_mode": 0,
             "gas_price_wei": 2_000_000_000,
+            "gas_fee_envelope": {"base_fee_wei": 100_000_000_000, "priority_fee_wei": 2_000_000_000, "effective_gas_price_wei": 102000000000, "max_fee_per_gas_wei": 122_000_000_000},
+                        # R1-D/§R1-F: canonical economics evidence + the approved fee envelope the
+                        # final pre-sign re-check consumes.
+                        "execution_economics": {"gross_profit_token": 3000000000000000000, "gas_cost_token": 0, "flashloan_fee_token": 0, "protocol_cost_token": 0, "builder_tip_token": 0, "builder_tip_bps": 0, "builder_tip_paid_path": False, "execution_buffer_token": 0, "deterministic_net_token": 3000000000000000000, "gas_units": 100000, "gas_units_source": "validated", "gas_price_wei": 102000000000, "gas_price_basis": "expected_effective_eip1559", "gas_cost_native_wei": 0, "fee_model": "eip1559", "l1_data_fee_wei": 0, "l1_data_fee_source": "none_no_separate_l1_component", "native_price_usd": 3000.0, "native_price_source": "oracle", "profit_token_decimals": 18, "profit_token_price_usd": 1000.0, "net_profit_usd": 0.0},
             "economics_profitable": True,
             "root_token": TOKEN_A,
             "optimal_amount_in": 1_000_000,
@@ -644,7 +654,8 @@ class TestLenderModeParity(unittest.TestCase):
         raw, force_balancer, tip, valid_until = args
         self.assertEqual(raw[6], 0)                 # validated Balancer mode
         self.assertTrue(force_balancer)
-        self.assertEqual(raw[0], 2_500_000)         # validated amount evidence
+        self.assertEqual(raw[0], 0)                 # R1-C: amountIn = 0 — the SAME
+        # contract-computed optimal-borrow policy the final mempool tx uses
         self.assertEqual(raw[1], 700_000)           # validated retention floor
         self.assertEqual(tip, builder_tip_bps_for("medium"))   # SAME policy tip
         contract.functions.yieldOut.assert_not_called()
@@ -676,6 +687,10 @@ class TestModeStateChangeFailClosed(unittest.TestCase):
             "validated_gas_units": 100_000,
             "validated_lender_mode": 0,
             "gas_price_wei": 2_000_000_000,
+            "gas_fee_envelope": {"base_fee_wei": 100_000_000_000, "priority_fee_wei": 2_000_000_000, "effective_gas_price_wei": 102000000000, "max_fee_per_gas_wei": 122_000_000_000},
+                        # R1-D/§R1-F: canonical economics evidence + the approved fee envelope the
+                        # final pre-sign re-check consumes.
+                        "execution_economics": {"gross_profit_token": 3000000000000000000, "gas_cost_token": 0, "flashloan_fee_token": 0, "protocol_cost_token": 0, "builder_tip_token": 0, "builder_tip_bps": 0, "builder_tip_paid_path": False, "execution_buffer_token": 0, "deterministic_net_token": 3000000000000000000, "gas_units": 100000, "gas_units_source": "validated", "gas_price_wei": 102000000000, "gas_price_basis": "expected_effective_eip1559", "gas_cost_native_wei": 0, "fee_model": "eip1559", "l1_data_fee_wei": 0, "l1_data_fee_source": "none_no_separate_l1_component", "native_price_usd": 3000.0, "native_price_source": "oracle", "profit_token_decimals": 18, "profit_token_price_usd": 1000.0, "net_profit_usd": 0.0},
             "economics_profitable": True,
             "root_token": TOKEN_A,
             "optimal_amount_in": 1_000_000,
@@ -706,6 +721,8 @@ class TestV2FeeMismatchNotExecutionReady(unittest.TestCase):
         opp = _validation_opp(is_mempool=False)
         opp.metadata["versions"] = versions
         opp.metadata["fees_bps"] = fees_bps
+        # the pip array is the normalization's FIRST source — override it too
+        opp.metadata["fees_pip"] = [f * 100 for f in fees_bps]
         return opp
 
     def test_mismatched_v2_fee_rejected_before_any_quote(self):
@@ -794,13 +811,15 @@ class TestConfirmedExecutionEvidence(unittest.TestCase, _ExecutorHarness):
         self.arm()
 
     def _direct(self, receipt):
-        self.relay.stop()
-        self.relay = patch("executor.executor.relay_transaction",
-                           return_value=RelayResult(success=True, tx_hash="0xdead", method="direct"))
-        self.relay.start()
-        self.receipt_patch = patch("executor.executor.wait_for_receipt", return_value=receipt)
-        self.receipt_patch.start()
-        self.addCleanup(self.receipt_patch.stop)
+        # every override is its own cleanup-scoped patcher — a stale relay
+        # patch must never leak into sibling tests
+        direct_relay = patch("executor.executor.relay_transaction",
+                             return_value=RelayResult(success=True, tx_hash="0xdead", method="direct"))
+        direct_relay.start()
+        self.addCleanup(direct_relay.stop)
+        receipt_patcher = patch("executor.executor.wait_for_receipt", return_value=receipt)
+        receipt_patcher.start()
+        self.addCleanup(receipt_patcher.stop)
 
     def _done_receipt(self, *, status=1, gas_used=300_000, eff_price=2_000_000_000,
                       token=None, amt=2 * W):
@@ -824,6 +843,7 @@ class TestConfirmedExecutionEvidence(unittest.TestCase, _ExecutorHarness):
             "validated_gas_units": 100_000,
             "validated_lender_mode": 1,
             "gas_price_wei": 2_000_000_000,
+            "gas_fee_envelope": {"base_fee_wei": 100000000000, "priority_fee_wei": 2000000000, "effective_gas_price_wei": 102000000000, "max_fee_per_gas_wei": 122000000000}, "execution_economics": {"gross_profit_token": 3000000000000000000, "gas_cost_token": 0, "flashloan_fee_token": 0, "protocol_cost_token": 0, "builder_tip_token": 0, "builder_tip_bps": 0, "builder_tip_paid_path": False, "execution_buffer_token": 0, "deterministic_net_token": 3000000000000000000, "gas_units": 100000, "gas_units_source": "validated", "gas_price_wei": 102000000000, "gas_price_basis": "expected_effective_eip1559", "gas_cost_native_wei": 0, "fee_model": "eip1559", "l1_data_fee_wei": 0, "l1_data_fee_source": "none_no_separate_l1_component", "native_price_usd": 3000.0, "native_price_source": "oracle", "profit_token_decimals": 18, "profit_token_price_usd": 1000.0, "net_profit_usd": 0.0},
             "economics_profitable": True,
             "root_token": TOKEN_A,
         }
@@ -847,7 +867,8 @@ class TestConfirmedExecutionEvidence(unittest.TestCase, _ExecutorHarness):
             "is_mempool": True, "execution_simulated": True, "execution_ready": True,
             "execution_supported": True, "validated_profit_floor_wei": 3 * W,
             "validated_gas_units": 100_000, "validated_lender_mode": 1,
-            "gas_price_wei": 2_000_000_000, "economics_profitable": True,
+            "gas_fee_envelope": {"base_fee_wei": 100000000000, "priority_fee_wei": 2000000000, "effective_gas_price_wei": 102000000000, "max_fee_per_gas_wei": 122000000000}, "execution_economics": {"gross_profit_token": 3000000000000000000, "gas_cost_token": 0, "flashloan_fee_token": 0, "protocol_cost_token": 0, "builder_tip_token": 0, "builder_tip_bps": 0, "builder_tip_paid_path": False, "execution_buffer_token": 0, "deterministic_net_token": 3000000000000000000, "gas_units": 100000, "gas_units_source": "validated", "gas_price_wei": 102000000000, "gas_price_basis": "expected_effective_eip1559", "gas_cost_native_wei": 0, "fee_model": "eip1559", "l1_data_fee_wei": 0, "l1_data_fee_source": "none_no_separate_l1_component", "native_price_usd": 3000.0, "native_price_source": "oracle", "profit_token_decimals": 18, "profit_token_price_usd": 1000.0, "net_profit_usd": 0.0},
+            "economics_profitable": True,
             "root_token": TOKEN_A,
         }
         result = self.executor.submit(opp)
@@ -861,7 +882,8 @@ class TestConfirmedExecutionEvidence(unittest.TestCase, _ExecutorHarness):
             "is_mempool": True, "execution_simulated": True, "execution_ready": True,
             "execution_supported": True, "validated_profit_floor_wei": 3 * W,
             "validated_gas_units": 100_000, "validated_lender_mode": 1,
-            "gas_price_wei": 2_000_000_000, "economics_profitable": True,
+            "gas_fee_envelope": {"base_fee_wei": 100000000000, "priority_fee_wei": 2000000000, "effective_gas_price_wei": 102000000000, "max_fee_per_gas_wei": 122000000000}, "execution_economics": {"gross_profit_token": 3000000000000000000, "gas_cost_token": 0, "flashloan_fee_token": 0, "protocol_cost_token": 0, "builder_tip_token": 0, "builder_tip_bps": 0, "builder_tip_paid_path": False, "execution_buffer_token": 0, "deterministic_net_token": 3000000000000000000, "gas_units": 100000, "gas_units_source": "validated", "gas_price_wei": 102000000000, "gas_price_basis": "expected_effective_eip1559", "gas_cost_native_wei": 0, "fee_model": "eip1559", "l1_data_fee_wei": 0, "l1_data_fee_source": "none_no_separate_l1_component", "native_price_usd": 3000.0, "native_price_source": "oracle", "profit_token_decimals": 18, "profit_token_price_usd": 1000.0, "net_profit_usd": 0.0},
+            "economics_profitable": True,
             "root_token": TOKEN_A,
         }
         result = self.executor.submit(opp)
@@ -875,7 +897,8 @@ class TestConfirmedExecutionEvidence(unittest.TestCase, _ExecutorHarness):
             "is_mempool": True, "execution_simulated": True, "execution_ready": True,
             "execution_supported": True, "validated_profit_floor_wei": 3 * W,
             "validated_gas_units": 100_000, "validated_lender_mode": 1,
-            "gas_price_wei": 2_000_000_000, "economics_profitable": True,
+            "gas_fee_envelope": {"base_fee_wei": 100000000000, "priority_fee_wei": 2000000000, "effective_gas_price_wei": 102000000000, "max_fee_per_gas_wei": 122000000000}, "execution_economics": {"gross_profit_token": 3000000000000000000, "gas_cost_token": 0, "flashloan_fee_token": 0, "protocol_cost_token": 0, "builder_tip_token": 0, "builder_tip_bps": 0, "builder_tip_paid_path": False, "execution_buffer_token": 0, "deterministic_net_token": 3000000000000000000, "gas_units": 100000, "gas_units_source": "validated", "gas_price_wei": 102000000000, "gas_price_basis": "expected_effective_eip1559", "gas_cost_native_wei": 0, "fee_model": "eip1559", "l1_data_fee_wei": 0, "l1_data_fee_source": "none_no_separate_l1_component", "native_price_usd": 3000.0, "native_price_source": "oracle", "profit_token_decimals": 18, "profit_token_price_usd": 1000.0, "net_profit_usd": 0.0},
+            "economics_profitable": True,
             "root_token": TOKEN_A,
         }
         result = self.executor.submit(opp)

@@ -103,10 +103,25 @@ def get_balancer_vault(chain_id: int) -> str | None:
     return BALANCER_VAULTS.get(chain_id)
 
 
-# Minimal Vault ABI for the flash-loan fee read (DSS-WO-ENG-018 WS-C).
+# Minimal ABIs for the flash-loan fee read (DSS-WO-ENG-018-R1 §R1-A).
+# The fee percentage does NOT live on the Vault itself: the actual Balancer
+# V2 interface exposes it through the ProtocolFeesCollector the Vault
+# returns, because that collector is the contract which owns (and can
+# change) the fee. Reading anything else would be evidence about the wrong
+# contract.
 _BALANCER_VAULT_FEE_ABI = [
     {
-        "name": "flashLoanFeePercentage",
+        "name": "getProtocolFeesCollector",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"name": "", "type": "address"}],
+    }
+]
+
+_BALANCER_COLLECTOR_FEE_ABI = [
+    {
+        "name": "getFlashLoanFeePercentage",
         "type": "function",
         "stateMutability": "view",
         "inputs": [],
@@ -114,35 +129,86 @@ _BALANCER_VAULT_FEE_ABI = [
     }
 ]
 
+_ZERO_ADDRESS = "0x" + "00" * 20
 
-def balancer_flash_loan_fee(w3: Web3, chain_id: int) -> "Fraction | None":
-    """Current Balancer V2 flash-loan fee percentage, or None when it cannot
-    be established.
 
-    DSS-WO-ENG-018 WS-C: Exec.sol repays ``amounts[0] + feeAmounts[0]`` on
-    the Balancer path, while the mode-0 ``yieldOut()`` quote does NOT deduct
-    that fee — so canonical economics must add ``amountIn × feePercentage``
-    exactly once for mode-0 candidates. The fee is governor-settable, so it
-    is read live from the Vault; when the read fails the fee is UNRESOLVED
-    (``None``) and economics fail closed — a candidate is never marked
-    economically executable on an ASSUMED zero fee.
+def balancer_flash_loan_fee_wad(w3: Web3, chain_id: int) -> "int | None":
+    """Current Balancer V2 flash-loan fee as an EXACT 18-decimal fixed-point
+    integer (WAD), or ``None`` when it cannot be established.
+
+    DSS-WO-ENG-018-R1 §R1-A: the lookup follows the actual Balancer V2
+    interface — ``IVault.getProtocolFeesCollector()`` first, then
+    ``IProtocolFeesCollector.getFlashLoanFeePercentage()`` on the returned
+    collector. The value is a WAD fixed-point integer and is returned
+    UNCONVERTED: consumers derive fee amounts only through exact integer
+    arithmetic (:func:`balancer_flash_loan_fee_amount`) — never a float
+    denominator, never a float-converted percentage.
+
+    A failed Vault lookup, failed collector lookup or zero collector address
+    leaves the fee UNRESOLVED (``None``) — economics fail closed on an
+    unresolvable fee, never on an assumed zero.
     """
-    from fractions import Fraction
     vault = BALANCER_VAULTS.get(int(chain_id))
     if not vault:
         return None
     try:
-        contract = w3.eth.contract(
+        vault_contract = w3.eth.contract(
             address=Web3.to_checksum_address(vault),
             abi=_BALANCER_VAULT_FEE_ABI,
         )
-        raw = int(contract.functions.flashLoanFeePercentage().call())
+        collector = str(vault_contract.functions.getProtocolFeesCollector().call())
+        if not collector or collector.lower() == _ZERO_ADDRESS:
+            log.debug("Balancer Vault returned no ProtocolFeesCollector — fee unresolved")
+            return None
+        collector_contract = w3.eth.contract(
+            address=Web3.to_checksum_address(collector),
+            abi=_BALANCER_COLLECTOR_FEE_ABI,
+        )
+        raw = int(collector_contract.functions.getFlashLoanFeePercentage().call())
         if raw < 0:
             return None
-        return Fraction(raw, 1e18)
+        return raw
     except Exception as e:
         log.debug(f"Balancer flash-loan fee lookup failed: {e}")
         return None
+
+
+def balancer_flash_loan_fee_amount(amount_in: int, fee_wad: int) -> int:
+    """The EXACT fee amount the Vault charges on a flash loan of ``amount_in``.
+
+    Balancer's Vault computes the flash-loan fee with fixed-point floor
+    arithmetic (``mulDown(amount, feePercentage)`` = ``amount × feeWAD //
+    1e18``) and Exec.sol repays ``amounts[0] + feeAmounts[0]`` with exactly
+    that ``feeAmounts[0]``. This helper reproduces the integer calculation
+    bit-exactly: no floats, and the searcher's cost is never estimated with
+    a rounding mode different from the Vault's own (this floor IS the
+    Vault's arithmetic, not an optimistic rounding-down of a real cost).
+
+    DSS-WO-ENG-018-R1 §R1-A.
+    """
+    if int(fee_wad) <= 0:
+        return 0
+    return int(int(amount_in) * int(fee_wad) // 10**18)
+
+
+def balancer_flash_loan_fee(w3: Web3, chain_id: int) -> "Fraction | None":
+    """Exact-rational view of the current Balancer flash-loan fee, or None
+    when it cannot be established.
+
+    Exact integer arithmetic: ``Fraction(wad, 10**18)`` with integer
+    numerator and denominator — a float denominator would make the
+    percentage itself inexact. Consumers that need a fee AMOUNT must use
+    :func:`balancer_flash_loan_fee_amount` (the Vault-exact floor), not
+    float multiplication.
+
+    Resolves via the ProtocolFeesCollector — see
+    :func:`balancer_flash_loan_fee_wad` (DSS-WO-ENG-018-R1 §R1-A).
+    """
+    from fractions import Fraction
+    wad = balancer_flash_loan_fee_wad(w3, chain_id)
+    if wad is None:
+        return None
+    return Fraction(int(wad), 10**18)
 
 
 def verify_lender_mode(

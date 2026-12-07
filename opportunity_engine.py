@@ -11,7 +11,6 @@ import time
 
 from logger import Opportunity, ValidationStage
 from optimizer.opportunity_ranker import rank, RankConfig
-from config import NATIVE_PRICE_USD
 from bounded_discovery import BoundedDiscoveryConfig, RankedPairUniverse, pool_is_searchable
 from log import get_logger
 
@@ -1048,10 +1047,19 @@ class OpportunityEngine:
         # fail closed with an explicit unresolved status instead of assuming
         # free execution. The maxFeePerGas worst-case ceiling is never
         # substituted as the ordinary expected cost.
-        from executor.builder import estimate_fee_envelope
-        from executor.lender import balancer_flash_loan_fee
+        from executor.builder import estimate_fee_envelope, fee_model_for, estimate_l1_data_fee, SIGNED_TX_ENVELOPE_ALLOWANCE_BYTES
+        from executor.lender import balancer_flash_loan_fee_wad
         envelope = estimate_fee_envelope(self.w3)
-        balancer_fee = balancer_flash_loan_fee(self.w3, self.chain_id)
+        # DSS-WO-ENG-018-R1 §R1-A: EXACT WAD integer evidence from the
+        # ProtocolFeesCollector (Vault → collector); never a float-converted
+        # percentage. Unresolvable → explicit unresolved flag (no assumed
+        # zero fee).
+        balancer_fee_wad = balancer_flash_loan_fee_wad(self.w3, self.chain_id)
+        # DSS-WO-ENG-018-R1 §R1-E: the chain's fee model decides whether an
+        # L1 data-availability fee must be established per candidate (OP
+        # Stack: yes, over the validated route calldata + signed-envelope
+        # allowance; Arbitrum: included in estimate/receipt, never added).
+        chain_fee_model = fee_model_for(self.chain_id)
         for opp in ready:
             meta = dict(opp.metadata)
             if envelope is not None:
@@ -1064,13 +1072,25 @@ class OpportunityEngine:
                 }
             else:
                 meta["gas_price_unresolved"] = True
-            # WS-C: live Balancer flash-loan fee evidence for mode-0
-            # candidates. Unresolvable → explicit unresolved flag (no
-            # assumed zero fee).
-            if balancer_fee is not None:
-                meta["balancer_flash_loan_fee_pct"] = float(balancer_fee)
+            if balancer_fee_wad is not None:
+                meta["balancer_flash_loan_fee_wad"] = int(balancer_fee_wad)
             else:
                 meta["balancer_flash_loan_fee_unresolved"] = True
+            if chain_fee_model == "opstack_l1_data_fee":
+                route_calldata = meta.get("route_calldata")
+                if route_calldata:
+                    try:
+                        payload = bytes.fromhex(str(route_calldata)[2:] if str(route_calldata).startswith("0x") else str(route_calldata))
+                        payload += b"\xff" * SIGNED_TX_ENVELOPE_ALLOWANCE_BYTES
+                        l1_fee = estimate_l1_data_fee(self.w3, self.chain_id, payload)
+                    except Exception:
+                        l1_fee = None
+                    if l1_fee is not None:
+                        meta["l1_data_fee_wei"] = int(l1_fee)
+                    else:
+                        meta["l1_data_fee_unresolved"] = True
+                else:
+                    meta["l1_data_fee_unresolved"] = True
             meta["state_validated_at"] = time.time()
             opp.metadata = meta
         if ready:
@@ -1082,8 +1102,11 @@ class OpportunityEngine:
             # stay visible (they remain in the pipeline result and the shadow
             # record with their unresolved status) but are never execution-
             # ready and are not ranked as ready.
+            # DSS-WO-ENG-018-R1 §R1-G: no static native price is passed —
+            # enrich resolves the CURRENT oracle valuation for the chain's
+            # wrapped-native asset itself and fails closed when it cannot.
             ready = enrich_many(
-                ready, native_price_usd=NATIVE_PRICE_USD,
+                ready,
                 cfg=EconomicsConfig(min_net_profit_usd=float(MIN_PROFIT_USD)),
             )
             unresolved = [o for o in ready if o.metadata.get("economics_status") == "unresolved"]

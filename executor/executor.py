@@ -77,6 +77,9 @@ from .builder import (
     build_batch_calls, build_execute_batch_tx,
     is_profitable_after_gas,           # canonical wrapper kept importable for compat/patching
     builder_tip_bps_for,
+    estimate_fee_envelope, FeeEnvelope, fee_model_for,
+    estimate_l1_data_fee, op_stack_l1_data_fee, SIGNED_TX_ENVELOPE_ALLOWANCE_BYTES,
+    FEE_MODEL_OPSTACK,
     MIN_EXECUTION_PROFIT_USD,
 )
 from .signer import sign_transaction, get_sender
@@ -220,6 +223,124 @@ class ArbExecutor:
         except (TypeError, ValueError):
             return None
         return value if value > 0 else None
+
+    def _break_even_budget(self, meta: dict) -> tuple:
+        """The opportunity's remaining profit budget in native wei, plus the
+        reserved L1 data fee (DSS-WO-ENG-018-R1 §R1-F).
+
+        budget = approved deterministic net (token) − configured minimum net
+        profit (token), converted to native wei with the enrichment's OWN
+        price/decimals evidence; the L1 data fee the enrichment reserved is
+        returned separately so the construction-time break-even clamp can
+        count it inside the same budget. ``(None, 0)`` when the economics
+        evidence cannot support a budget — the caller then builds without
+        the clamp only if the canonical gate has already approved the
+        candidate.
+        """
+        econ = meta.get("execution_economics") or {}
+        try:
+            net_token = int(econ["deterministic_net_token"])
+            price = float(econ["profit_token_price_usd"])
+            decimals = int(econ["profit_token_decimals"])
+            native_price = float(econ["native_price_usd"])
+        except (KeyError, TypeError, ValueError):
+            return None, 0
+        if price <= 0 or native_price <= 0 or decimals < 0:
+            return None, 0
+        # The configured minimum must REMAIN after the signed envelope's
+        # worst-case spend: budget = net − MIN_PROFIT_USD (token units).
+        min_token = int((float(MIN_PROFIT_USD) / price) * (10 ** decimals))
+        budget_token = max(0, net_token - min_token)
+        budget_native = int((budget_token / (10 ** decimals)) * price / native_price * 1e18)
+        l1_reserved = int(econ.get("l1_data_fee_wei", 0) or 0)
+        return budget_native, l1_reserved
+
+    def _final_economics_check(self, meta: dict, *, gas_units_for_cost: int,
+                               calldata: bytes, approved_envelope: FeeEnvelope | None) -> tuple:
+        """Pre-sign re-check of canonical net profit on the EXACT transaction
+        about to be signed (DSS-WO-ENG-018-R1 §R1-D/§R1-F).
+
+        * gas evidence: the Flashbots simulation's measured gas for the exact
+          tx when available, else the execution-grade estimate economics used;
+        * expected price: the APPROVED envelope (carried from economics) —
+          a fresh envelope whose effective price exceeds the approved basis
+          is a REFUSAL (never submit at a higher expected price than the
+          approval), and its lower price is used only when it is genuinely
+          cheaper;
+        * L1 data fee: the EXACT GasPriceOracle fee over the BUILT calldata
+          plus the signed-envelope allowance (OP Stack chains; the estimate/
+          receipt basis already includes it on Arbitrum).
+
+        Returns ``(ok, reason)`` — ``ok=False`` means the candidate must NOT
+        be signed or submitted.
+        """
+        econ = meta.get("execution_economics") or {}
+        try:
+            gross_token = int(econ["gross_profit_token"])
+            gas_price_wei = int(econ["gas_price_wei"])
+            loan = int(econ["flashloan_fee_token"])
+            protocol = int(econ["protocol_cost_token"])
+            tip = int(econ["builder_tip_token"])
+            buffer = int(econ["execution_buffer_token"])
+            price = float(econ["profit_token_price_usd"])
+            decimals = int(econ["profit_token_decimals"])
+            native_price = float(econ["native_price_usd"])
+        except (KeyError, TypeError, ValueError):
+            return False, "canonical economics evidence unavailable for the final re-check"
+
+        # R1 §R1-F: never submit at a higher EXPECTED effective price than
+        # the approval basis. With no carried envelope, resolve the current
+        # one; a higher effective price means state moved past the approval
+        # — revalidation, not silent approval.
+        approved_price = gas_price_wei
+        if approved_envelope is None:
+            fresh = estimate_fee_envelope(self.w3)
+            if fresh is None:
+                return False, "fee basis unresolved at construction (no approved envelope)"
+            if fresh.effective_gas_price_wei > gas_price_wei:
+                return False, (
+                    f"current effective price {fresh.effective_gas_price_wei} exceeds the "
+                    f"approved basis {gas_price_wei} — revalidation required (R1 §R1-F)"
+                )
+            approved_price = fresh.effective_gas_price_wei
+
+        # R1 §R1-E: exact L1 data fee over the BUILT payload (OP Stack); on
+        # Arbitrum/EIP-1559 models estimate_l1_data_fee returns 0 (the
+        # estimate/receipt basis already includes the component).
+        try:
+            chain_id = int(getattr(self, "chain_id", 0) or 0)
+        except (TypeError, ValueError):
+            chain_id = 0
+        payload = bytes(calldata) + b"\xff" * SIGNED_TX_ENVELOPE_ALLOWANCE_BYTES
+        l1_exact = estimate_l1_data_fee(self.w3, chain_id, payload)
+        if l1_exact is None:
+            return False, "L1 data fee cannot be established for the built transaction"
+
+        gas_native = max(0, int(gas_units_for_cost)) * approved_price + max(0, l1_exact)
+        gas_token = int((gas_native / 1e18) * native_price / max(price, 1e-18) * (10 ** decimals))
+        from optimizer.execution_economics import ExecutionEconomics as _EE
+        net_token = _EE(
+            gross_profit_wei=gross_token,
+            gas_cost_wei=gas_token,
+            flashloan_fee_wei=loan,
+            protocol_cost_wei=protocol,
+            builder_tip_wei=tip,
+            execution_buffer_wei=buffer,
+        ).deterministic_net_wei
+        net_usd = (net_token / (10 ** decimals)) * price
+        if net_usd < float(MIN_PROFIT_USD):
+            return False, (
+                f"final exact-simulation economics net ${net_usd:.6f} below the configured "
+                f"minimum ${MIN_PROFIT_USD:.2f} — candidate not submitted (R1 §R1-D)"
+            )
+        # The EXPECTED spend must also fit the break-even budget.
+        budget_native, l1_reserved = self._break_even_budget(meta)
+        if budget_native is not None and gas_native > budget_native:
+            return False, (
+                f"expected spend {gas_native} wei exceeds the remaining profit budget "
+                f"{budget_native} wei — candidate not submitted (R1 §R1-F)"
+            )
+        return True, f"final net ${net_usd:.6f} (gas {gas_units_for_cost}×{approved_price} + L1 {l1_exact})"
 
     @staticmethod
     def _contract_min_profit(meta_min_profit: object, validated_floor_wei: int) -> int:
@@ -683,6 +804,27 @@ class ArbExecutor:
             log.error(f"Cannot execute: {e}")
             raise
 
+        # DSS-WO-ENG-018-R1 §R1-F: construction uses the SAME fee envelope
+        # canonical economics were approved against (carried in metadata) —
+        # ONE envelope for economics and construction, so the signed
+        # transaction can never target a higher expected effective price
+        # than the approval basis. Without a carried envelope a fresh one is
+        # resolved here and the final re-check below enforces the approved-
+        # price rule and recomputes economics against it before signing.
+        env_meta = meta.get("gas_fee_envelope") or None
+        approved_envelope = None
+        if env_meta:
+            try:
+                approved_envelope = FeeEnvelope(
+                    base_fee_wei=int(env_meta["base_fee_wei"]),
+                    priority_fee_wei=int(env_meta["priority_fee_wei"]),
+                    effective_gas_price_wei=int(env_meta["effective_gas_price_wei"]),
+                    max_fee_per_gas_wei=int(env_meta["max_fee_per_gas_wei"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                approved_envelope = None  # fall through to a fresh basis + re-check
+        fee_budget_wei, l1_reserved_wei = self._break_even_budget(meta)
+
         tx = build_execute_tx(
             w3=self.w3,
             arb_exec = self._arb_exec,
@@ -691,7 +833,35 @@ class ArbExecutor:
             builder_tip_bps=builder_tip_bps,
             sender=sender,
             gas_units=gas_units,
+            fee_envelope=approved_envelope,
+            fee_budget_wei=fee_budget_wei,
+            l1_data_fee_wei=l1_reserved_wei,
         )
+
+        # ── Step 5b (R1 §R1-D/§R1-F): FINAL economics re-check on the EXACT
+        # transaction about to be signed. Gas evidence: the Flashbots
+        # simulation's measured gas when available (the exact tx), else the
+        # execution-grade estimate canonical economics used. A candidate
+        # whose final net moves below the configured minimum — or whose
+        # expected spend exceeds its break-even budget — is NOT signed or
+        # submitted. The gas LIMIT keeps its documented margin; the margin
+        # is never a cost input.
+        gas_units_for_cost = int(sim_result.get("gas_used") or meta.get("adversarial_gas_units") or meta.get("validated_gas_units") or 0)
+        # tx["data"] may be a hex string (web3 build) or bytes — normalize to
+        # bytes for the L1 fee payload.
+        built_calldata = tx.get("data") or b""
+        if isinstance(built_calldata, str):
+            built_calldata = bytes.fromhex(built_calldata[2:] if built_calldata.startswith("0x") else built_calldata)
+        ok, reason = self._final_economics_check(
+            meta,
+            gas_units_for_cost=gas_units_for_cost,
+            calldata=built_calldata,
+            approved_envelope=approved_envelope,
+        )
+        if not ok:
+            log.debug(f"Skipping: final economics re-check failed | {reason}")
+            return [None] * 4 if for_batch else None
+        log.debug(f"Final economics re-check passed | {reason}")
 
         # ── Step 6: Sign (signer enforces switch/chain/custody) ───────────────
         raw_tx = sign_transaction(self.w3, tx, chain_id=self.chain_id)
@@ -728,7 +898,13 @@ class ArbExecutor:
             receipt = wait_for_receipt(self.w3, result.tx_hash, timeout=30)
             if receipt:
                 status = receipt.get("status", 0)
-                evidence = self.extract_done_evidence(receipt, builder_tip_bps)
+                # DSS-WO-ENG-018-R1 §R1-E: the ACTUAL signed payload is the
+                # basis for the actual L1 data fee on OP Stack chains — the
+                # receipt's gasUsed × effectiveGasPrice covers L2 execution
+                # only there. Arbitrum/EIP-1559 receipts are complete.
+                evidence = self.extract_done_evidence(
+                    receipt, builder_tip_bps, raw_signed_tx=bytes(raw_tx) if raw_tx else None,
+                )
                 if status == 1:
                     outcome = "confirmed"
                     log.info(
@@ -882,8 +1058,10 @@ class ArbExecutor:
         # Pick the amount with highest verified profit
         return max(results, key=lambda x: x[1])
 
-    def extract_done_evidence(self, receipt, builder_tip_bps: int = 0) -> dict:
-        """Confirmed-execution evidence from a receipt (DSS-WO-ENG-018 WS-E).
+    def extract_done_evidence(self, receipt, builder_tip_bps: int = 0,
+                              raw_signed_tx: "bytes | None" = None) -> dict:
+        """Confirmed-execution evidence from a receipt (DSS-WO-ENG-018 WS-E,
+        R1 §R1-E/§R1-15).
 
         The DONE event records the GROSS profit BEFORE the WETH builder tip
         (Exec.sol `_processProfit` emits ``DONE(tIn, profit)`` before the
@@ -893,13 +1071,17 @@ class ArbExecutor:
           * ``builder_tip_wei`` is the tip owed on the WETH-profit path only
             (gross × the SAME shared policy bps the transaction carried),
             zero on non-WETH paths the contract pays no tip for;
-          * actual gas expenditure comes from the receipt's
-            ``gasUsed × effectiveGasPrice`` — real execution evidence, not a
-            preflight quote;
+          * actual gas expenditure: on EIP-1559 and Arbitrum chains the
+            receipt's ``gasUsed × effectiveGasPrice`` IS the complete fee
+            (Arbitrum receipts include the L1 component — never added
+            twice); on OP Stack chains the receipt covers L2 execution ONLY,
+            so the L1 data fee over the ACTUAL signed payload is added ONCE
+            via the GasPriceOracle (the payload the chain itself charges);
           * ``owner_net_pnl_token_wei = gross − tip`` in the DONE token's
-            base units, with gas expenditure reported separately in native
-            wei (they are different denominations and are never silently
-            mixed).
+            base units, with the total actual native fee expenditure reported
+            separately in native wei (different denominations, never silently
+            mixed) — together they reconcile the operator's received token
+            profit, the builder tip and the total actual fee spend.
         """
         try:
             events = self._arb_exec.events.DONE().process_receipt(receipt)
@@ -913,6 +1095,31 @@ class ArbExecutor:
             tip = (gross * int(builder_tip_bps) // 10_000) if tip_paid_path else 0
             gas_used = int(receipt.get("gasUsed", 0) or 0)
             effective_gas_price = int(receipt.get("effectiveGasPrice", 0) or 0)
+            l2_expenditure = gas_used * effective_gas_price
+            l1_data_fee = 0
+            l1_source = "none_no_separate_l1_component"
+            try:
+                chain_id = int(getattr(self, "chain_id", 0) or 0)
+            except (TypeError, ValueError):
+                chain_id = 0
+            if fee_model_for(chain_id) == FEE_MODEL_OPSTACK:
+                if raw_signed_tx:
+                    l1_actual = op_stack_l1_data_fee(self.w3, bytes(raw_signed_tx))
+                    if l1_actual is not None:
+                        l1_data_fee = int(l1_actual)
+                        l1_source = "gas_price_oracle_signed_payload"
+                    else:
+                        l1_source = "unresolved_at_confirmation"
+                        log.warning(
+                            "L1 data fee could not be established at confirmation — "
+                            "reported expenditure covers L2 execution only"
+                        )
+                else:
+                    l1_source = "unresolved_no_signed_payload"
+                    log.warning(
+                        "OP Stack confirmation without the signed payload — "
+                        "reported expenditure covers L2 execution only"
+                    )
             return {
                 "token": token,
                 "gross_amt": gross,
@@ -920,7 +1127,10 @@ class ArbExecutor:
                 "tip_paid_path": tip_paid_path,
                 "gas_used": gas_used,
                 "effective_gas_price_wei": effective_gas_price,
-                "gas_expenditure_native_wei": gas_used * effective_gas_price,
+                "l2_gas_expenditure_native_wei": l2_expenditure,
+                "l1_data_fee_native_wei": l1_data_fee,
+                "l1_data_fee_source": l1_source,
+                "gas_expenditure_native_wei": l2_expenditure + l1_data_fee,
                 "owner_net_pnl_token_wei": gross - tip,
             }
         except Exception as e:

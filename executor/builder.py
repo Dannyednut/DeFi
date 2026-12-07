@@ -51,7 +51,10 @@ from config import (
     DEFAULT_GAS_UNITS, GAS_MULTIPLIER, ARB_EXEC_ABI, NATIVE_PRICE_USD,
     get_chain,
 )
-from execution_profile import profile_for, fee_policy_for
+from execution_profile import (
+    profile_for, fee_policy_for, fee_model_for,
+    FEE_MODEL_EIP1559, FEE_MODEL_OPSTACK, FEE_MODEL_ARBITRUM, FEE_MODEL_ZKSYNC,
+)
 from tvl import token_price
 from log import get_logger
 from .chain_execution import profile_for as _profile_for_reexport  # noqa: F401  (compat re-export)
@@ -90,8 +93,12 @@ def builder_tip_bps_for(competition_level: object) -> int:
 
 # DSS-WO-ENG-018 WS-A.6: conservative priority-fee floor used ONLY when the
 # RPC's eth_maxPriorityFeePerGas lookup fails — never zero (a zero priority
-# tip must not silently become the expected fee basis), capped downstream by
-# the chain policy validation. Documented instead of invented-in-silence.
+# tip must not silently become the expected fee basis). DSS-WO-ENG-018-R1
+# §R1-F: the floor is CLAMPED to the chain's configured priority-fee ceiling
+# (execution_profile.fee_policy_for) before use — a fallback that would make
+# a Base or Arbitrum transaction fail policy validation is not a useful
+# fallback; on such chains the chain-appropriate reviewed cap is used
+# instead. Documented instead of invented-in-silence.
 PRIORITY_FEE_FLOOR_WEI = Web3.to_wei(2, "gwei")
 
 
@@ -105,6 +112,10 @@ class FeeEnvelope(NamedTuple):
     * ``max_fee_per_gas_wei`` — the worst-case exposure ceiling sent as
       ``maxFeePerGas``; it is a bound, not the ordinary expected cost, and is
       never substituted into expected economics without reason.
+
+    This is the PER-GAS basis only. Chain-specific L1 data-availability fees
+    (OP Stack) are opportunity-specific payload costs handled by
+    :func:`estimate_l1_data_fee` (R1 §R1-E) — never folded in here.
     """
     base_fee_wei: int
     priority_fee_wei: int
@@ -119,8 +130,10 @@ def estimate_fee_envelope(w3: Web3) -> FeeEnvelope | None:
     A total failure (no base fee AND no legacy gas price) returns ``None`` —
     callers must fail closed (gas economics UNRESOLVED, no transaction
     built), never treat gas as free. A priority-fee lookup failure alone
-    falls back to the documented floor above so the expected price stays
-    defensible and non-zero.
+    falls back to the documented floor CLAMPED to the chain's configured
+    priority-fee ceiling (R1 §R1-F) so the expected price stays defensible,
+    non-zero and policy-valid. Chains without a reviewed fee policy return
+    ``None`` (fail closed).
     """
     try:
         latest = w3.eth.get_block("latest")
@@ -133,13 +146,22 @@ def estimate_fee_envelope(w3: Web3) -> FeeEnvelope | None:
     except Exception:
         return None
     try:
-        profile = profile_for(int(w3.eth.chain_id))
+        chain_id = int(w3.eth.chain_id)
+        profile = profile_for(chain_id)
+        policy = fee_policy_for(chain_id)
         if profile.chain_id == 324:
             priority_fee = 0
         else:
-            priority_fee = int(w3.eth.max_priority_fee)
+            try:
+                priority_fee = int(w3.eth.max_priority_fee)
+            except Exception:
+                # R1 §R1-F: chain-appropriate documented fallback — the
+                # generic floor, clamped to the chain's reviewed ceiling, so
+                # the fallback can never violate the chain's own policy
+                # validation (e.g. Base/Arbitrum low-cap chains).
+                priority_fee = min(int(PRIORITY_FEE_FLOOR_WEI), int(policy.max_priority_fee_wei))
     except Exception:
-        priority_fee = int(PRIORITY_FEE_FLOOR_WEI)
+        return None
     if priority_fee < 0:
         priority_fee = 0
     return FeeEnvelope(
@@ -151,6 +173,139 @@ def estimate_fee_envelope(w3: Web3) -> FeeEnvelope | None:
 
 
 # ── Transaction policy (the construction boundary) ──────────────────────────
+
+# ── Chain-specific L1 data-availability fees (DSS-WO-ENG-018-R1 §R1-E) ──────
+#
+# Fee models (execution_profile.fee_model_for):
+#   * eip1559 (Ethereum/BSC/Polygon/Sepolia) — receipt gasUsed ×
+#     effectiveGasPrice IS the complete fee; no separate L1 component.
+#   * zksync (324) — bespoke pubdata pricing inside the fee; documented
+#     approximation (see the delivery report's remaining-fee-models list).
+#   * opstack_l1_data_fee (Base 8453, OP Stack Ecotone+) — the L1 data fee is
+#     charged SEPARATELY from L2 execution gas: receipt gasUsed /
+#     effectiveGasPrice cover L2 execution ONLY. Preflight economics add
+#     ``GasPriceOracle.l1Fee(payload)`` once; confirmation accounting adds the
+#     l1Fee over the ACTUAL signed payload once. Never both a model estimate
+#     and an oracle add within the same stage.
+#   * arbitrum_l1_included (Nitro 42161) — eth_estimateGas and receipt
+#     gasUsed ALREADY include the L1 data component (paid at the combined
+#     effectiveGasPrice). ``NodeInterface.gasEstimateComponents()`` is used
+#     ONLY as reconciliation evidence that the estimate really contains the
+#     L1 component; the component is NEVER added a second time.
+
+OP_STACK_GAS_PRICE_ORACLE = "0x42000000000000000000000000000000000075F5"
+ARBITRUM_NODE_INTERFACE = "0x00000000000000000000000000000000000000c8"
+
+_GAS_PRICE_ORACLE_ABI = [
+    {
+        "name": "l1Fee",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [{"name": "_data", "type": "bytes"}],
+        "outputs": [{"name": "", "type": "uint256"}],
+    }
+]
+
+_NODE_INTERFACE_ABI = [
+    {
+        "name": "gasEstimateComponents",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [
+            {"name": "to", "type": "address"},
+            {"name": "data", "type": "bytes"},
+        ],
+        "outputs": [
+            {"name": "gasEstimate", "type": "uint64"},
+            {"name": "gasEstimateForL1", "type": "uint64"},
+            {"name": "l1BaseFeeWei", "type": "uint256"},
+            {"name": "l1PremiumWei", "type": "uint256"},
+        ],
+    }
+]
+
+# Signed-transaction envelope allowance for OP Stack preflight L1 estimates:
+# the EIP-1559 RLP header/fields plus the 65-byte ECDSA signature, over and
+# above the swap calldata — ~100 bytes, overwhelmingly non-zero. The
+# preflight estimate covers calldata + this allowance so the approved basis
+# includes the real charge; the break-even constraint (R1 §R1-F) bounds any
+# residual drift, and confirmation accounting uses the ACTUAL signed payload.
+SIGNED_TX_ENVELOPE_ALLOWANCE_BYTES = 100
+
+
+def op_stack_l1_data_fee(w3: Web3, payload: bytes) -> int | None:
+    """Exact L1 data-availability fee (wei) for ``payload`` via the OP Stack
+    GasPriceOracle predeploy — the interface appropriate to the ACTIVE
+    upgrade, because the predeploy itself implements the current
+    Ecotone/Interop math (L1 base fee + blob fee + scalars). ``None`` when
+    the oracle cannot be read: the complete fee cannot be established and
+    economics must stay unresolved (R1 §R1-E)."""
+    try:
+        oracle = w3.eth.contract(
+            address=Web3.to_checksum_address(OP_STACK_GAS_PRICE_ORACLE),
+            abi=_GAS_PRICE_ORACLE_ABI,
+        )
+        raw = int(oracle.functions.l1Fee(bytes(payload)).call())
+        return raw if raw >= 0 else None
+    except Exception as e:
+        log.debug(f"OP Stack L1 data fee lookup failed: {e}")
+        return None
+
+
+def arbitrum_l1_fee_components(w3: Web3, to: str, calldata: bytes) -> "dict | None":
+    """Arbitrum Nitro L1/L2 fee decomposition via NodeInterface.
+
+    Returns ``{gas_estimate, gas_estimate_for_l1, l1_base_fee_wei,
+    l1_premium_wei, l1_component_wei}`` where
+    ``l1_component_wei = gasEstimateForL1 × (l1BaseFeeWei + l1PremiumWei)``
+    per the NodeInterface semantics, or ``None`` when the precompile cannot
+    be read. EVIDENCE ONLY: the configured RPC's ``eth_estimateGas`` and
+    receipt ``gasUsed`` already include this component, so callers must
+    never add it a second time (R1 §R1-E)."""
+    try:
+        node = w3.eth.contract(
+            address=Web3.to_checksum_address(ARBITRUM_NODE_INTERFACE),
+            abi=_NODE_INTERFACE_ABI,
+        )
+        gas_estimate, gas_for_l1, l1_base_fee, l1_premium = (
+            node.functions.gasEstimateComponents(
+                Web3.to_checksum_address(to), bytes(calldata)
+            ).call()
+        )
+        gas_for_l1 = int(gas_for_l1)
+        return {
+            "gas_estimate": int(gas_estimate),
+            "gas_estimate_for_l1": gas_for_l1,
+            "l1_base_fee_wei": int(l1_base_fee),
+            "l1_premium_wei": int(l1_premium),
+            "l1_component_wei": gas_for_l1 * (int(l1_base_fee) + int(l1_premium)),
+        }
+    except Exception as e:
+        log.debug(f"Arbitrum gasEstimateComponents lookup failed: {e}")
+        return None
+
+
+def estimate_l1_data_fee(w3: Web3, chain_id: int, payload: bytes) -> int | None:
+    """Chain-aware L1 data-availability fee (wei) for ``payload``.
+
+    * OP Stack chains: ``GasPriceOracle.l1Fee(payload)`` — added ONCE in
+      preflight economics and ONCE in confirmation accounting (each stage
+      separately, per the fee model above).
+    * Arbitrum: estimate/receipt already include the component, so this
+      returns 0 (the NodeInterface decomposition is separate reconciliation
+      evidence — see :func:`arbitrum_l1_fee_components`).
+    * Other reviewed chains: 0 — no separate L1 component exists.
+
+    ``None`` = the fee cannot be established on a chain whose model has an
+    L1 component → callers leave economics unresolved (fail closed).
+    """
+    model = fee_model_for(int(chain_id))
+    if model == FEE_MODEL_OPSTACK:
+        return op_stack_l1_data_fee(w3, bytes(payload))
+    if model in (FEE_MODEL_ARBITRUM, FEE_MODEL_EIP1559, FEE_MODEL_ZKSYNC):
+        return 0
+    return None
+
 
 def _uint_field(value: object, name: str) -> int:
     """Strict unsigned-integer field parsing: reject bools, floats, strings
@@ -401,6 +556,10 @@ def build_execute_tx(
     builder_tip_bps: int,
     sender: str,
     gas_units: int = DEFAULT_GAS_UNITS,
+    *,
+    fee_envelope: "FeeEnvelope | None" = None,
+    fee_budget_wei: "int | None" = None,
+    l1_data_fee_wei: int = 0,
 ) -> dict:
     """
     Build the raw EIP-1559 transaction dict for ArbExec.swap().
@@ -412,19 +571,38 @@ def build_execute_tx(
         force_balancer:   Pass True to force Balancer flash loan.
         builder_tip_bps:  Builder tip in basis points (1% = 100 bps).
         sender:           EOA address (from private key).
-        gas_units:        Gas limit estimate.
+        gas_units:        Gas limit estimate (the margined permitted limit).
+        fee_envelope:     The fee basis CANONICAL ECONOMICS were computed
+                          against (R1 §R1-F). When provided it is used
+                          verbatim — construction and approval share ONE
+                          envelope, so the signed transaction can never
+                          target a higher expected effective price than the
+                          opportunity was approved at. When omitted, a fresh
+                          envelope is estimated and the caller MUST recompute
+                          economics against it before signing.
+        fee_budget_wei:   The opportunity's remaining profit budget in native
+                          wei (approved net profit above the configured
+                          minimum, converted at the enrichment's evidence).
+                          R1 §R1-F break-even constraint: the signed
+                          envelope's worst-case spend
+                          (gas_limit × maxFeePerGas + L1 data fee) may never
+                          exceed it — maxFeePerGas is clamped, and a basis
+                          that cannot even cover the EXPECTED price is
+                          refused outright.
+        l1_data_fee_wei:  The L1 data-availability fee reserved for this
+                          transaction (OP Stack chains; R1 §R1-E) — part of
+                          the same break-even budget.
 
     Returns:
         Unsigned transaction dict ready for signing.
 
-    DSS-WO-ENG-018 WS-A.6: the fee envelope comes from the shared
-    ``estimate_fee_envelope`` helper — ``maxFeePerGas`` stays the worst-case
-    exposure ceiling, and the same envelope's ``effective_gas_price_wei``
-    (base + priority) is what canonical economics use as the EXPECTED price.
-    A total fee-basis failure raises ``ExecutionRefused`` (fail closed: no
-    transaction is built on a zero or invented fee basis).
+    DSS-WO-ENG-018 WS-A.6: ``maxFeePerGas`` stays the worst-case exposure
+    ceiling, and the envelope's ``effective_gas_price_wei`` (base + priority)
+    is what canonical economics use as the EXPECTED price. A missing fee
+    basis or a budget-impossible basis raises ``ExecutionRefused`` (fail
+    closed).
     """
-    envelope = estimate_fee_envelope(w3)
+    envelope = fee_envelope if fee_envelope is not None else estimate_fee_envelope(w3)
     if envelope is None:
         raise ExecutionRefused(
             "fee envelope unavailable: no base fee and no legacy gas price "
@@ -434,6 +612,23 @@ def build_execute_tx(
     base_fee = envelope.base_fee_wei
     priority_fee = envelope.priority_fee_wei
     max_fee = envelope.max_fee_per_gas_wei
+
+    # R1 §R1-F: the opportunity-specific break-even constraint. The SIGNED
+    # envelope cannot spend more than the remaining profit budget under the
+    # permitted (margined) transaction gas limit:
+    #   gas_limit × maxFeePerGas + L1 data fee ≤ fee_budget_wei
+    if fee_budget_wei is not None and int(fee_budget_wei) >= 0 and int(gas_units) > 0:
+        budget_for_gas = int(fee_budget_wei) - max(0, int(l1_data_fee_wei))
+        affordable_max_fee = budget_for_gas // int(gas_units)
+        if affordable_max_fee < envelope.effective_gas_price_wei:
+            raise ExecutionRefused(
+                "break-even constraint violated: the approved profit budget "
+                f"({fee_budget_wei} wei) cannot cover the expected fee basis "
+                f"({envelope.effective_gas_price_wei} wei/gas × {gas_units} gas "
+                f"+ L1 {l1_data_fee_wei} wei) — refusing to build (R1 §R1-F)"
+            )
+        max_fee = min(max_fee, affordable_max_fee)
+
     try:
         latest = w3.eth.get_block("latest")
         block_number = latest.get("number", w3.eth.block_number) + 1

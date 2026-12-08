@@ -510,8 +510,25 @@ class ArbExecutor:
 
     def _execute(self, opp: Opportunity, for_batch = False) -> ExecutionResult | None:
         meta          = opp.metadata or {}
-        ad_tuple      = meta.get("arb_data")       # from getProfit() for 2-pool
-        fees_pip      = meta.get("fees_pip", [f * 100 for f in meta.get("fees_bps", [])])
+        # DSS-WO-ENG-018-R2 §R2-B: discovery output (`meta["arb_data"]` — the
+        # detector's mode-0 getProfit()/yieldOut tuple) is NEVER consumed at
+        # construction. The final transaction is built from the VALIDATED
+        # candidate evidence: validated mode, validated amount evidence,
+        # validated profit floor, the opp's own route and the ONE normalized
+        # ordered fee array — preserved together.
+        # DSS-WO-ENG-018-R2 §R2-C: the fee array comes from the same
+        # normalized route-fee evidence validation and adversarial simulation
+        # use — never re-read from raw metadata, never defaulted to an empty
+        # array for a route with pools.
+        from validation.route_evidence import route_fees_pip
+        fees_pip = route_fees_pip(opp)
+        if fees_pip is None:
+            log.debug(
+                "Skipping: normalized route fee evidence missing/invalid for a "
+                "%d-pool route — the executor never invents fees or re-reads "
+                "raw metadata (R2 §R2-C)", len(opp.pools or []),
+            )
+            return [None] * 4 if for_batch else None
         from_mempool  = meta.get("is_mempool", False)
         trigger_tx    = meta.get("trigger_tx", "")
         hop_count     = meta.get("hop_count", len(opp.pools))
@@ -642,7 +659,7 @@ class ArbExecutor:
                 return [None] * 4 if for_batch else None
 
             arb_data = build_arb_data(
-                ad_tuple=ad_tuple,
+                ad_tuple=None,
                 opp_tokens=list(tokens),
                 opp_pools=list(pools),
                 opp_fees_pip=fees_pip,
@@ -653,32 +670,39 @@ class ArbExecutor:
             )
             log.info(f"Executing mempool arb | lender={lender.lender_name} mode={lender.mode} token_in={token_in} hops={hop_count} profit_wei={profit_wei}")
         else:
-            # ── Step 1: Determine optimal amount ─────────────────────────────────
-            on_chain_amount = int(ad_tuple[0]) if ad_tuple else 0
-
-            if on_chain_amount > 0:
-                # 2-pool: use on-chain amount
-                amount_in = on_chain_amount
-                profit_wei    = meta.get("profit_wei", 0)
-            else:
-                # 3+ pool: golden section only
-                try:
-                    off_chain = get_optimal_amount(
-                        self.w3, list(pools), list(tokens), fees_pip, mode=0
-                    )
-                    amount_in  = off_chain.amount_in
-                    profit_wei = off_chain.expected_profit
-                except Exception as e:
-                    log.debug(f"Off-chain optimizer failed for {hop_count}-hop: {e}")
-                    return None
-
-            if amount_in <= 0:
-                log.debug("Skipping: amount_in=0 after optimization")
-                return None
-
-            if profit_wei <= 0:
-                log.debug("Skipping: profit_wei=0")
-                return None
+            # ── Step 1: amount-selection policy — ONE policy for every path ─────
+            # DSS-WO-ENG-018-R2 §R2-B: the validated quote, the adversarial
+            # candidate and the FINAL transaction all share the same
+            # amount-selection policy — ``amountIn = 0``, the contract computes
+            # its optimal borrow at execution state (Exec.sol
+            # _determineBorrow). The VALIDATED amount (``quote_amount_in_raw``
+            # — the amount the contract resolved for the validated mode at
+            # validation state) is preserved as the evidence bundle together
+            # with the validated mode, route, fee array and profit floor: it
+            # is the lender-feasibility basis and the canonical-economics
+            # loan basis. Discovery ``arb_data`` amounts and optimizer
+            # fallback amounts are never substituted into the transaction.
+            validated_amount = meta.get("quote_amount_in_raw")
+            if validated_amount is None or int(validated_amount) <= 0:
+                log.debug(
+                    "Skipping: validated amount evidence missing (the winning "
+                    "quote's resolved amountIn) — failing closed, discovery "
+                    "amounts are never substituted"
+                )
+                return [None] * 4 if for_batch else None
+            validated_amount = int(validated_amount)
+            quote_mode = meta.get("quote_amount_in_mode")
+            if quote_mode is not None and int(quote_mode) != meta.get("validated_lender_mode"):
+                log.debug(
+                    "Skipping: validated amount evidence inconsistent (quote "
+                    "mode %s != validated lender mode %s) — mixed stale "
+                    "evidence, failing closed",
+                    quote_mode, meta.get("validated_lender_mode"),
+                )
+                return [None] * 4 if for_batch else None
+            amount_in = 0
+            profit_wei = validated_floor_wei
+            min_profit = self._contract_min_profit(min_profit, validated_floor_wei)
 
             # ── Step 2: lender mode — the VALIDATED mode, verified ─────────────
             # DSS-WO-ENG-018 WS-B: ordinary candidates carry the mode the
@@ -686,18 +710,20 @@ class ArbExecutor:
             # NOT re-run lender selection (the old re-selection could choose
             # a DIFFERENT mode than validation when Balancer liquidity
             # changed); instead it verifies the validated mode is still
-            # feasible for this amount and FAILS CLOSED otherwise — a silent
-            # substitution of the other, unvalidated mode is never allowed.
+            # feasible for the VALIDATED amount and FAILS CLOSED otherwise —
+            # a silent substitution of the other, unvalidated mode is never
+            # allowed.
             validated_mode = meta.get("validated_lender_mode")
             if validated_mode is None:
                 log.debug("Skipping: no validated lender mode — failing closed")
                 return [None] * 4 if for_batch else None
             mode = int(validated_mode)
-            if not verify_lender_mode(self.w3, self.chain_id, token_in, amount_in, mode):
+            if not verify_lender_mode(self.w3, self.chain_id, token_in, validated_amount, mode):
                 log.debug(
                     "Skipping: validated lender mode %d no longer feasible for "
-                    "amount=%d (execution-relevant state changed) — revalidation "
-                    "required, no mode substitution", mode, amount_in,
+                    "the validated amount=%d (execution-relevant state changed) "
+                    "— revalidation required, no mode substitution",
+                    mode, validated_amount,
                 )
                 return [None] * 4 if for_batch else None
             lender = LenderChoice(
@@ -725,24 +751,19 @@ class ArbExecutor:
                 )
                 return [None] * 4 if for_batch else None
 
-            # ── Step 3b: validated-floor contract guard (DSS-WO-ENG-017 §2) ──────
-            # Ordinary opportunities get the SAME validated-floor protection
-            # as mempool backruns: the canonical validated floor (resolved
-            # once above, before either branch) is the authoritative
-            # contract-level minimum for the ordinary path too.
-            min_profit = self._contract_min_profit(min_profit, validated_floor_wei)
-
-            # ── Step 4: Build ArbData ─────────────────────────────────────────────
-            # for external flash loans (mode 0), borrowPool is ignored by contract
-
+            # ── Step 4: Build ArbData from the VALIDATED candidate evidence ────
+            # No discovery tuple, no optimizer amount: the same route the
+            # validator quoted, the same ordered fee array, the same mode,
+            # the same profit floor, the same amount-selection policy
+            # (amountIn = 0) as the simulated candidate (R2 §R2-B).
             arb_data = build_arb_data(
-                ad_tuple=ad_tuple,
+                ad_tuple=None,
                 opp_tokens=list(tokens),
                 opp_pools=list(pools),
                 opp_fees_pip=fees_pip,
-                amount_in=amount_in if not (lender.mode==1 or for_batch) else _get_amount_out(self.w3, amount_in, token_in, pools[0], fees_pip[0]),
+                amount_in=amount_in,
                 token_in=token_in,
-                mode=1 if for_batch else lender.mode,
+                mode=lender.mode,
                 min_profit=min_profit,
             )
 

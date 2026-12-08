@@ -23,13 +23,32 @@ from typing import Iterable
 
 def _coerce_pip_list(raw: Iterable, pools_len: int) -> list[int] | None:
     """Coerce a fee iterable to a validated pip array, or None when the
-    evidence is missing/invalid for the route's pool count."""
+    evidence is missing/invalid for the route's pool count.
+
+    DSS-WO-ENG-018-R2 §R2-C: NON-INTEGRAL fee values are REJECTED, never
+    silently truncated — a float 30.5 or a string "30.5" is invalid
+    evidence (truncation would reinterpret the pool's actual fee tier),
+    while integral floats/strings (30.0, "30") are accepted.
+    """
     if raw is None:
         return None
-    try:
-        pips = [int(f) for f in raw]
-    except (TypeError, ValueError):
-        return None
+    pips: list[int] = []
+    for f in raw:
+        if isinstance(f, bool):
+            return None
+        if isinstance(f, int):
+            pips.append(f)
+        elif isinstance(f, float):
+            if not f.is_integer():
+                return None
+            pips.append(int(f))
+        elif isinstance(f, str):
+            try:
+                pips.append(int(f.strip()))
+            except ValueError:
+                return None  # e.g. "30.5" — non-integral, never truncated
+        else:
+            return None
     if len(pips) != pools_len or pools_len == 0:
         return None
     if any(p <= 0 for p in pips):
@@ -89,11 +108,15 @@ def route_protocol_evidence(opp) -> "list[str] | None":
 
     Precedence: ``metadata["protocols"]`` (mempool candidates carry it from
     PendingOpportunity.to_opportunity) then ``metadata["versions"]``
-    (detector cycles). A list shorter than the pool count is incomplete
-    evidence → None (the V2-fee check then fails closed instead of guessing).
+    (detector cycles). DSS-WO-ENG-018-R2 §R2-C: the evidence must align
+    EXACTLY with the route's pool count — a longer or shorter list is
+    incomplete evidence → None (the V2-fee check and the execution precheck
+    then fail closed instead of guessing).
     """
     meta = opp.metadata or {}
     pools_len = len(getattr(opp, "pools", []) or [])
+    if pools_len == 0:
+        return None
     for key in ("protocols", "versions"):
         raw = meta.get(key)
         if raw:
@@ -101,6 +124,6 @@ def route_protocol_evidence(opp) -> "list[str] | None":
                 entries = [str(getattr(e, "value", e) or "") for e in raw]
             except TypeError:
                 return None
-            if len(entries) >= pools_len and pools_len > 0:
+            if len(entries) == pools_len:
                 return entries
     return None

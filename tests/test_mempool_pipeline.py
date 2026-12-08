@@ -8,6 +8,7 @@ the mempool/backrun detection path, exercising the real code at every stage
 with math cross-checked against an independent reference computation.
 """
 import sys
+import time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -135,8 +136,11 @@ def test_mempool_backrun_pipeline_end_to_end(monkeypatch):
     tracker_opp.metadata["gas_units"] = result.gas_estimate
     tracker_opp.metadata["gas_price_wei"] = swap.gas_price
 
-    with patch("optimizer.opportunity_economics.token_price",
-               side_effect=lambda a: 1.0 if a.lower() in (USDC, DAI) else 2000.0), \
+    def _price_ev(a):
+        return {"price_usd": 1.0 if a.lower() in (USDC, DAI) else 2000.0,
+                "source": "binance", "timestamp": time.time(), "age_seconds": 0.0}
+    with patch("optimizer.opportunity_economics.token_price_evidence",
+               side_effect=_price_ev), \
          patch("optimizer.opportunity_economics.token_decimals_or_none", return_value=18):
         enriched = enrich(tracker_opp, cfg=EconomicsConfig(execution_buffer_bps=300), native_price_usd=2000.0)
 

@@ -91,6 +91,7 @@ def _mempool_opp(metadata: dict | None = None) -> Opportunity:
         "validated_lender_mode": 1,
         "validated_lender": "pool_flash_swap",
         "gas_price_wei": 2_000_000_000,
+        "fees_pip": [3000, 3000],
         "gas_fee_envelope": {"base_fee_wei": 100_000_000_000, "priority_fee_wei": 2_000_000_000, "effective_gas_price_wei": 102000000000, "max_fee_per_gas_wei": 122_000_000_000},
                     # R1-D/§R1-F: canonical economics evidence + the approved fee envelope the
                     # final pre-sign re-check consumes.

@@ -176,19 +176,22 @@ def balancer_flash_loan_fee_wad(w3: Web3, chain_id: int) -> "int | None":
 def balancer_flash_loan_fee_amount(amount_in: int, fee_wad: int) -> int:
     """The EXACT fee amount the Vault charges on a flash loan of ``amount_in``.
 
-    Balancer's Vault computes the flash-loan fee with fixed-point floor
-    arithmetic (``mulDown(amount, feePercentage)`` = ``amount × feeWAD //
-    1e18``) and Exec.sol repays ``amounts[0] + feeAmounts[0]`` with exactly
-    that ``feeAmounts[0]``. This helper reproduces the integer calculation
-    bit-exactly: no floats, and the searcher's cost is never estimated with
-    a rounding mode different from the Vault's own (this floor IS the
-    Vault's arithmetic, not an optimistic rounding-down of a real cost).
+    Balancer V2's Vault computes the flash-loan fee with the FixedPoint
+    library's ``mulUp`` — the product ``amount × feeWAD`` is divided by
+    ``1e18`` and the result ROUNDS UP to the next whole unit whenever the
+    division leaves a remainder. This helper reproduces that ceiling
+    arithmetic bit-exactly (integer ceil division, no floats): the
+    searcher's repayment cost is never understated. Rounding DOWN here
+    would price the loan fee below what the contract actually repays.
 
-    DSS-WO-ENG-018-R1 §R1-A.
+    DSS-WO-ENG-018-R1 §R1-A + R2 §R2-A (mulUp correction).
     """
     if int(fee_wad) <= 0:
         return 0
-    return int(int(amount_in) * int(fee_wad) // 10**18)
+    a = int(amount_in)
+    w = int(fee_wad)
+    # ceil(a × w / 1e18) — FixedPoint.mulUp semantics
+    return -(-a * w // 10**18)
 
 
 def balancer_flash_loan_fee(w3: Web3, chain_id: int) -> "Fraction | None":

@@ -98,6 +98,10 @@ def _opp(*, is_mempool: bool, token_in: str, floor: int | None = None,
         "validated_gas_units": 300_000,
         "validated_lender_mode": 1,
         "validated_lender": "pool_flash_swap",
+        # R2 §R2-B: the validated amount evidence bundle (resolved amountIn of
+        # the winning quote + its mode) the ordinary construction consumes
+        "quote_amount_in_raw": 10**18,
+        "quote_amount_in_mode": 1,
         "gas_price_wei": 102_000_000_000,
         "gas_fee_envelope": {"base_fee_wei": 100_000_000_000, "priority_fee_wei": 2_000_000_000, "effective_gas_price_wei": 102000000000, "max_fee_per_gas_wei": 122_000_000_000},
             # R1-D/§R1-F: canonical economics evidence + the approved fee envelope the

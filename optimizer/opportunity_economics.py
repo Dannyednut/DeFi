@@ -47,7 +47,7 @@ from dataclasses import dataclass
 from typing import Iterable
 
 from config import get_chain
-from tvl import token_price, token_decimals_or_none
+from tvl import token_price_evidence, token_decimals_or_none
 from logger import Opportunity
 from optimizer.execution_economics import ExecutionEconomics
 from executor.builder import builder_tip_bps_for, fee_model_for
@@ -114,7 +114,7 @@ def enrich(opp: Opportunity, *, cfg: EconomicsConfig | None = None,
             "gas price unavailable — gas cost cannot be established (never zero-cost)",
         )
 
-    # ── Profit-token decimals and price (WS-D / R1 §R1-G) ────────────────────
+    # ── Profit-token decimals and price (WS-D / R1 §R1-G / R2 §R2-D) ──────────
     profit_token = meta.get("root_token") or (opp.tokens[0] if opp.tokens else "")
     p_decimals = token_decimals_or_none(profit_token) if profit_token else None
     # A KNOWN zero-decimal token is legitimate evidence (R1 §R1-G): only an
@@ -124,16 +124,26 @@ def enrich(opp: Opportunity, *, cfg: EconomicsConfig | None = None,
             opp, meta,
             f"profit-token decimals unknown for {profit_token[:10]} — no assumed 18",
         )
-    p_price = token_price(profit_token)
-    if not p_price or p_price <= 0:
+    # R2 §R2-D: the price must be CURRENT MARKET EVIDENCE with provenance —
+    # the oracle's own source+timestamp. A config-seeded value, a stale
+    # cache entry (which get_price() would still serve) or an unprovenanced
+    # fallback is not acceptable: economics fail closed.
+    p_ev = token_price_evidence(profit_token) if profit_token else None
+    if not p_ev or float(p_ev["price_usd"]) <= 0:
         return _mark_unresolved(
             opp, meta,
-            f"profit-token price unknown for {profit_token[:10]} — no native-price assumption",
+            f"profit-token price is not current market evidence for "
+            f"{profit_token[:10]} (stale / config-seeded / missing — no "
+            f"native-price assumption, R2 §R2-D)",
         )
+    p_price = float(p_ev["price_usd"])
+    p_price_source = str(p_ev["source"])
+    p_price_timestamp = float(p_ev["timestamp"])
 
-    # ── Native-token valuation (R1 §R1-G) ─────────────────────────────────────
+    # ── Native-token valuation (R1 §R1-G / R2 §R2-D) ──────────────────────────
     # CURRENT oracle evidence for the chain's wrapped-native asset — never a
-    # static configured USD value.
+    # static configured value, never a config-seeded cache entry, never a
+    # stale fallback.
     try:
         chain = get_chain(int(getattr(opp, "chain_id", 0) or 0))
         weth = (chain.wrapped_native or "").lower() if chain else ""
@@ -142,15 +152,20 @@ def enrich(opp: Opportunity, *, cfg: EconomicsConfig | None = None,
     if native_price_usd is not None:
         native_price = float(native_price_usd)
         native_price_source = "explicit_override"
+        native_price_timestamp = None
     elif weth:
-        native_price = token_price(weth)
-        native_price_source = f"oracle:{weth[:10]}"
-        if not native_price or native_price <= 0:
+        n_ev = token_price_evidence(weth)
+        if not n_ev or float(n_ev["price_usd"]) <= 0:
             return _mark_unresolved(
                 opp, meta,
                 "current native-token price unavailable — gas conversion "
-                "cannot be established (no assumed USD price, R1 §R1-G)",
+                "cannot be established (no assumed USD price, R1 §R1-G; a "
+                "config-seeded or stale cache value is not market evidence, "
+                "R2 §R2-D)",
             )
+        native_price = float(n_ev["price_usd"])
+        native_price_source = f"oracle:{n_ev['source']}"
+        native_price_timestamp = float(n_ev["timestamp"])
     else:
         return _mark_unresolved(opp, meta, "chain wrapped-native asset unknown — native valuation unresolved")
 
@@ -304,11 +319,15 @@ def enrich(opp: Opportunity, *, cfg: EconomicsConfig | None = None,
         "fee_model": fee_model,
         "l1_data_fee_wei": l1_data_fee_wei,
         "l1_data_fee_source": l1_data_fee_source,
-        # R1 §R1-G: native valuation evidence.
+        # R1 §R1-G + R2 §R2-D: price evidence with provenance — source and
+        # timestamp of the oracle observation actually used.
         "native_price_usd": native_price,
         "native_price_source": native_price_source,
+        "native_price_timestamp": native_price_timestamp,
         "profit_token_decimals": p_decimals,
         "profit_token_price_usd": p_price,
+        "profit_token_price_source": p_price_source,
+        "profit_token_price_timestamp": p_price_timestamp,
         "net_profit_usd": opp.net_profit_usd,
     }
     meta["economics_status"] = "resolved"

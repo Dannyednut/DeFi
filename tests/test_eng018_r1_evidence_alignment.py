@@ -30,11 +30,20 @@ Coverage map (work-order numbering):
 from __future__ import annotations
 
 import os
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 W = 10 ** 18
+
+def _price_ev(price=3000.0):
+    """R2 §R2-D price-evidence shape the enrich boundary consumes."""
+    if price is None:
+        return None
+    return {"price_usd": price, "source": "binance",
+            "timestamp": time.time(), "age_seconds": 0.0}
+
 
 WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
 TOKEN_A = "0x" + "aa" * 20
@@ -147,16 +156,23 @@ class TestBalancerProtocolFeesCollectorFee(unittest.TestCase):
         self.assertEqual(frac, Fraction(0, 10**18))
         self.assertEqual(balancer_flash_loan_fee_amount(10**21, 0), 0)
 
-    def test_positive_fee_amount_uses_vault_floor_arithmetic(self):
-        # Vault mulDown: amount × feeWAD // 1e18 — bit-exact integer floor.
-        # wad = 5e15 = 0.5%: 1_999_999 × 0.005 = 9_999.995 → floor 9_999.
+    def test_positive_fee_amount_uses_vault_mulUp_ceiling(self):
+        # Vault FixedPoint.mulUp: amount × feeWAD / 1e18 rounds UP — the
+        # searcher's repayment cost is never understated (R2 §R2-A).
         wad = 5_000_000_000_000_000  # 0.5% as WAD
-        self.assertEqual(balancer_flash_loan_fee_amount(1_999_999, wad), 9_999)
+        # product with a non-zero remainder: 1_999_999 × 0.005 = 9_999.995
+        self.assertEqual(balancer_flash_loan_fee_amount(1_999_999, wad), 10_000)
+        # product exactly divisible: 2_000_000 × 0.005 = 10_000
         self.assertEqual(balancer_flash_loan_fee_amount(2_000_000, wad), 10_000)
-        # exactness vs the rational value, at a scale where floats drift
+        # smallest amounts that expose the ONE-UNIT difference vs a floor
+        self.assertEqual(balancer_flash_loan_fee_amount(1, 1), 1)          # floor would give 0
+        self.assertEqual(balancer_flash_loan_fee_amount(1, wad), 1)        # 0.005 → ceil 1
+        self.assertEqual(balancer_flash_loan_fee_amount(2_000_000, wad) -
+                         ((2_000_000 * wad) // 10**18), 0)                 # exact division: no bump
+        # exactness at a scale where floats drift
         big_amount = 10**24 + 12345
-        exact = (big_amount * wad) // 10**18
-        self.assertEqual(balancer_flash_loan_fee_amount(big_amount, wad), exact)
+        self.assertEqual(balancer_flash_loan_fee_amount(big_amount, wad),
+                         -(-(big_amount * wad) // 10**18))
 
     def test_failed_vault_lookup_is_unresolved(self):
         self.assertIsNone(balancer_flash_loan_fee_wad(_balancer_w3(vault_raises=True), ETHEREUM))
@@ -428,7 +444,7 @@ def _econ_opp(extra=None):
 
 
 def _enrich(opp):
-    with patch("optimizer.opportunity_economics.token_price", return_value=3000.0), \
+    with patch("optimizer.opportunity_economics.token_price_evidence", return_value=_price_ev(3000.0)), \
          patch("optimizer.opportunity_economics.token_decimals_or_none", return_value=18):
         return enrich(opp, native_price_usd=3000.0)
 
@@ -539,7 +555,7 @@ class TestFlashbotsSimGasRecheck(unittest.TestCase, _R1ExecutorHarness):
                 "is_mempool": True, "trigger_tx": "", "execution_simulated": True,
                 "execution_ready": True, "execution_supported": True,
                 "validated_profit_floor_wei": 20_000_000_000_000_000,
-                "validated_gas_units": 100_000, "validated_lender_mode": 1,
+                "validated_gas_units": 100_000, "validated_lender_mode": 1, "fees_pip": [3000, 3000],
                 "gas_price_wei": 102_000_000_000,
                 "gas_fee_envelope": dict(ENVELOPE),
                 "execution_economics": dict(ECON),
@@ -612,7 +628,7 @@ class TestBaseL1FeeAccounting(unittest.TestCase, _R1ExecutorHarness):
                 "validated_lender_mode": 1,
             },
         )
-        with patch("optimizer.opportunity_economics.token_price", return_value=3000.0), \
+        with patch("optimizer.opportunity_economics.token_price_evidence", return_value=_price_ev(3000.0)), \
              patch("optimizer.opportunity_economics.token_decimals_or_none", return_value=18):
             out = enrich(opp)
         econ = out.metadata["execution_economics"]
@@ -638,7 +654,7 @@ class TestBaseL1FeeAccounting(unittest.TestCase, _R1ExecutorHarness):
                 # established the complete fee → economics unresolved
             },
         )
-        with patch("optimizer.opportunity_economics.token_price", return_value=3000.0), \
+        with patch("optimizer.opportunity_economics.token_price_evidence", return_value=_price_ev(3000.0)), \
              patch("optimizer.opportunity_economics.token_decimals_or_none", return_value=18):
             out = enrich(opp)
         self.assertEqual(out.metadata["economics_status"], "unresolved")
@@ -688,7 +704,7 @@ class TestArbitrumNoDoubleCount(unittest.TestCase):
                 # deliberately NO l1_data_fee_wei — the model must not need it
             },
         )
-        with patch("optimizer.opportunity_economics.token_price", return_value=3000.0), \
+        with patch("optimizer.opportunity_economics.token_price_evidence", return_value=_price_ev(3000.0)), \
              patch("optimizer.opportunity_economics.token_decimals_or_none", return_value=18):
             out = enrich(opp)
         econ = out.metadata["execution_economics"]
@@ -789,7 +805,7 @@ class TestSharedEnvelopeConstruction(unittest.TestCase, _R1ExecutorHarness):
                 "is_mempool": True, "trigger_tx": "", "execution_simulated": True,
                 "execution_ready": True, "execution_supported": True,
                 "validated_profit_floor_wei": 50_600_000_000_000_000_000,
-                "validated_gas_units": 100_000, "validated_lender_mode": 1,
+                "validated_gas_units": 100_000, "validated_lender_mode": 1, "fees_pip": [3000, 3000],
                 # NO carried envelope; approval price was 102 gwei
                 "gas_price_wei": 102_000_000_000,
                 "execution_economics": dict(ECON),
@@ -894,24 +910,29 @@ class TestCurrentNativeValuation(unittest.TestCase):
 
     def test_oracle_native_price_is_used(self):
         opp = _econ_opp()
-        with patch("optimizer.opportunity_economics.token_price",
-                   side_effect=lambda addr: 3000.0 if addr.lower() == WETH.lower() else 1000.0), \
+        with patch("optimizer.opportunity_economics.token_price_evidence",
+                   return_value=_price_ev(3000.0)), \
              patch("optimizer.opportunity_economics.token_decimals_or_none", return_value=18):
             out = enrich(opp)          # NO explicit native price — production path
         econ = out.metadata["execution_economics"]
-        self.assertEqual(econ["native_price_source"], f"oracle:{WETH[:10]}")
+        # provenance: the oracle SOURCE and TIMESTAMP are stamped on the record
+        self.assertEqual(econ["native_price_source"], "oracle:binance")
+        self.assertIsNotNone(econ["native_price_timestamp"])
+        self.assertEqual(econ["profit_token_price_source"], "binance")
         self.assertEqual(econ["native_price_usd"], 3000.0)
         # gas conversion used the CURRENT oracle native price
         self.assertEqual(econ["gas_cost_native_wei"], 300_000 * 2_000_000_000)
 
     def test_unavailable_native_price_is_unresolved(self):
         opp = _econ_opp({"root_token": TOKEN_A})
-        with patch("optimizer.opportunity_economics.token_price",
-                   side_effect=lambda addr: 1000.0 if addr.lower() != WETH.lower() else None), \
+        with patch("optimizer.opportunity_economics.token_price_evidence",
+                   side_effect=lambda addr: {"price_usd": 1000.0, "source": "binance",
+                                             "timestamp": time.time(), "age_seconds": 0.0}
+                   if addr.lower() != WETH.lower() else None), \
              patch("optimizer.opportunity_economics.token_decimals_or_none", return_value=18):
             out = enrich(opp)
         self.assertEqual(out.metadata["economics_status"], "unresolved")
-        self.assertIn("native-token price unavailable", out.metadata["economics_unresolved_reason"])
+        self.assertIn("current native-token price unavailable", out.metadata["economics_unresolved_reason"])
 
 
 class TestZeroDecimalEvidence(unittest.TestCase):
@@ -920,7 +941,7 @@ class TestZeroDecimalEvidence(unittest.TestCase):
     def test_zero_decimals_accepted(self):
         opp = _econ_opp({"root_token": TOKEN_A})
         opp.metadata["validated_profit_floor_wei"] = 10 * W
-        with patch("optimizer.opportunity_economics.token_price", return_value=1.0), \
+        with patch("optimizer.opportunity_economics.token_price_evidence", return_value=_price_ev(1.0)), \
              patch("optimizer.opportunity_economics.token_decimals_or_none", return_value=0):
             out = enrich(opp)
         self.assertEqual(out.metadata["economics_status"], "resolved")
@@ -928,7 +949,7 @@ class TestZeroDecimalEvidence(unittest.TestCase):
 
     def test_absent_decimals_still_fail_closed(self):
         opp = _econ_opp({"root_token": TOKEN_A})
-        with patch("optimizer.opportunity_economics.token_price", return_value=1.0), \
+        with patch("optimizer.opportunity_economics.token_price_evidence", return_value=_price_ev(1.0)), \
              patch("optimizer.opportunity_economics.token_decimals_or_none", return_value=None):
             out = enrich(opp)
         self.assertEqual(out.metadata["economics_status"], "unresolved")

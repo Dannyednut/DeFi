@@ -14,6 +14,8 @@ WETH-or-token-denominated value instead of $0 when prices are unknown.
 from __future__ import annotations
 
 import math
+import time
+
 import requests
 from typing import Optional, TYPE_CHECKING
 
@@ -140,7 +142,7 @@ def token_price(addr: str) -> Optional[float]:
         price = _oracle.get_price(addr)
         if price is not None:
             return price
-            
+
     # 2. Check Graph Metadata (DEX-derived ETH or direct USD)
     if _graph_ref is not None:
         addr_lower = addr.lower()
@@ -149,7 +151,7 @@ def token_price(addr: str) -> Optional[float]:
             # 2a. Direct USD price from rich subgraphs
             if meta.get("usd_price"):
                 return meta["usd_price"]
-            
+
             # 2b. Derived ETH conversion
             if meta.get("derived_eth"):
                 native_price = _oracle.get_native_price() if _oracle else _NATIVE_PRICE_USD
@@ -157,6 +159,64 @@ def token_price(addr: str) -> Optional[float]:
 
     # 3. Fallback
     return _FALLBACK.get(addr.lower())
+
+
+# Maximum age of a market price observation accepted as CURRENT evidence at
+# the economics boundary — the same horizon the price oracle's own cache TTL
+# enforces for refresh scheduling (prices._CACHE_TTL).
+_PRICE_EVIDENCE_MAX_AGE_SECONDS = 60.0
+
+
+def token_price_evidence(addr: str) -> "Optional[dict]":
+    """CURRENT market-evidence USD price with provenance, or ``None``.
+
+    DSS-WO-ENG-018-R2 §R2-D: the canonical economics boundary must consume
+    prices that are provably CURRENT MARKET OBSERVATIONS. This helper uses
+    the EXISTING price oracle's own source and timestamp information
+    (PriceOracle.get_price_with_sources) and accepts a price only when:
+
+      * at least one NON-config market source contributed an observation
+        (a cache entry seeded from configuration — source ``"config"`` — is
+        an assumed value, never a market observation);
+      * the newest market observation is within
+        ``_PRICE_EVIDENCE_MAX_AGE_SECONDS`` (``get_price()`` happily returns
+        expired entries while scheduling a refresh — economics must not
+        consume them).
+
+    Graph-metadata and fallback prices carry no source/timestamp provenance
+    and are therefore never returned here. The returned evidence dict is
+    ``{price_usd, source, timestamp, age_seconds}`` — the exact provenance
+    the economics record stamps. ``None`` = no reliable fresh market
+    evidence → callers fail closed (economics unresolved).
+
+    No new oracle or pricing service is introduced — this is a strict,
+    provenance-aware read of the existing one.
+    """
+    if _oracle is None:
+        return None
+    try:
+        agg = _oracle.get_price_with_sources(addr)
+    except Exception:
+        return None
+    if agg is None or not getattr(agg, "sources", None):
+        return None
+    if not getattr(agg, "price_usd", None) or float(agg.price_usd) <= 0:
+        return None
+    market = [s for s in agg.sources
+              if getattr(s, "price", None) is not None and float(s.price) > 0
+              and str(getattr(s, "name", "") or "").lower() not in ("config",)]
+    if not market:
+        return None  # configuration-only cache — not market evidence
+    newest = max(market, key=lambda s: s.timestamp)
+    age = time.time() - float(newest.timestamp)
+    if age < 0 or age > _PRICE_EVIDENCE_MAX_AGE_SECONDS:
+        return None  # stale — get_price() may still serve it; economics must not
+    return {
+        "price_usd": float(agg.price_usd),
+        "source": str(newest.name),
+        "timestamp": float(newest.timestamp),
+        "age_seconds": age,
+    }
 
 
 def token_decimals(addr: str) -> int:

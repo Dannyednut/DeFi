@@ -275,7 +275,7 @@ class _OrdinaryHarness:
             is_native = str(addr).lower() == str(_native_addr).lower()
             p = 3000.0 if is_native else _pp
             return {"price_usd": p, "source": "binance",
-                    "timestamp": 10**9, "age_seconds": 1.0, "sources": []}
+                    "timestamp": time.time(), "age_seconds": 1.0, "sources": []}
         patch("executor.executor.token_price_evidence",
               side_effect=_fresh_ev).start()
         self.executor.use_flashbots = False

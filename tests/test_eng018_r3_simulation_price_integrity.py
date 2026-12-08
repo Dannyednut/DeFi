@@ -201,7 +201,7 @@ class _ExecutorHarness:
             is_native = str(addr).lower() == str(_native_addr).lower()
             pv = 3000.0 if is_native else 3000.0
             return {"price_usd": pv, "source": "binance",
-                    "timestamp": 10**9, "age_seconds": 1.0, "sources": []}
+                    "timestamp": time.time(), "age_seconds": 1.0, "sources": []}
         patch("executor.executor.token_price_evidence",
               side_effect=_fresh_ev).start()
 

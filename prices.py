@@ -229,22 +229,31 @@ class PriceOracle:
     ) -> asyncio.Task:
         """Launch background price refresh task.
 
-        DSS-WO-ENG-018-R3 §R3-D + R4 §R4-E: the default cadence is
+        DSS-WO-ENG-018-R3 §R3-D + R4 §R4-E + R5 §R5-B: the default cadence is
         ``_REFRESH_INTERVAL_SECONDS`` (45s) — strictly INSIDE the 60s
         freshness horizon the execution-economics boundary
         (tvl.token_price_evidence) enforces.
 
-        Cadence semantics (R4-E): refreshes are scheduled against a FIXED
-        DEADLINE — the next cycle starts at (previous START + interval), so
-        the duration of a refresh (network round trips, rate-limit
-        backoffs) does NOT silently extend the interval between refresh
-        STARTS on top of itself.
+        ACTUAL scheduling semantics (R5-B, stated honestly): refreshes are
+        scheduled against a FIXED DEADLINE GRID — slot k starts at
+        (first_start + k·interval). After a cycle completes, missed slots
+        are SKIPPED (never executed as immediate catch-up refreshes) and
+        the next cycle starts at the FIRST scheduled slot strictly AFTER
+        the refresh completed. Consequently:
 
-        HONEST LIMITATION — this is best-effort, not a guarantee: an
-        observation is only as old as (refresh duration + interval), so a
-        slow or backed-off cycle CAN still leave observations older than
-        the horizon. The freshness GUARANTEE deliberately lives at the
-        CONSUMPTION boundary, not the scheduler:
+        * a refresh slower than the interval does NOT trigger an immediate
+          catch-up cycle, and successive refresh STARTS are never less
+          than ``interval_seconds`` apart — a slow or rate-limit-backed-off
+          refresh DELAYS the whole grid rather than bursting API calls;
+        * refreshes are strictly sequential (one loop, no overlap);
+        * a refresh slower than the interval pushes all later slots out —
+          the interval between refresh STARTS can therefore be LONGER than
+          the configured cadence, and an observation's age can exceed the
+          horizon under overrun.
+
+        HONEST LIMITATION — the scheduler does NOT guarantee observations
+        stay younger than the horizon. The freshness GUARANTEE deliberately
+        lives at the CONSUMPTION boundary, not the scheduler:
         ``tvl.token_price_evidence`` refuses every observation older than
         the horizon and triggers a real on-demand refresh
         (``PriceOracle.refresh_price_sync``) before an execution decision —
@@ -255,8 +264,9 @@ class PriceOracle:
         if interval_seconds is None:
             interval_seconds = _REFRESH_INTERVAL_SECONDS
         async def _loop():
-            # R4-E: deadline-based cadence — measure from the START of each
-            # cycle, not its completion.
+            # R5-B: deadline-grid cadence. ``deadline`` is the NEXT
+            # scheduled slot; overruns skip missed slots instead of
+            # catching up immediately.
             deadline = time.monotonic() + interval_seconds
             while True:
                 try:
@@ -270,8 +280,13 @@ class PriceOracle:
                     log.warning(f"Background refresh error: {e}")
 
                 now = time.monotonic()
-                await asyncio.sleep(max(0.0, deadline - now))
-                # drift-corrected: the next deadline stays on the fixed grid
+                # R5-B: skip every slot the overrun already passed — the
+                # next refresh starts at the first FUTURE slot, so the
+                # start-to-start interval never drops below the configured
+                # cadence and no catch-up burst is emitted.
+                while deadline <= now:
+                    deadline += interval_seconds
+                await asyncio.sleep(deadline - now)
                 deadline += interval_seconds
         
         self._refresh_task = asyncio.create_task(_loop(), name="price_oracle_refresh")

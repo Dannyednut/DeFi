@@ -38,6 +38,7 @@ No signing, no broadcasting, no network.
 from __future__ import annotations
 
 import asyncio
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -60,8 +61,9 @@ from tests.test_eng018_r3_simulation_price_integrity import (
 NATIVE_ADDR = get_chain(ETHEREUM).wrapped_native
 
 
-def _ev(price, source="binance", timestamp=10 ** 9, age=1.0):
-    return {"price_usd": price, "source": source, "timestamp": timestamp,
+def _ev(price, source="binance", timestamp=None, age=1.0):
+    ts = time.time() if timestamp is None else timestamp
+    return {"price_usd": price, "source": source, "timestamp": ts,
             "age_seconds": age,
             "sources": [{"source": source, "price_usd": price,
                          "timestamp": timestamp, "age_seconds": age,

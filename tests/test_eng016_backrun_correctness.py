@@ -46,6 +46,8 @@ import os
 import pathlib
 import sys
 import unittest
+import time
+
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -180,7 +182,7 @@ class _EnabledExecutorTestMixin:
             is_native = str(addr).lower() == str(_native_addr).lower()
             p = 3000.0 if is_native else _pp
             return {"price_usd": p, "source": "binance",
-                    "timestamp": 10**9, "age_seconds": 1.0, "sources": []}
+                    "timestamp": time.time(), "age_seconds": 1.0, "sources": []}
         patch("executor.executor.token_price_evidence",
               side_effect=_fresh_ev).start()
         # Sepolia has no FLASHBOTS_RPCS entry → use_flashbots is False;

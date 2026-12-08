@@ -55,6 +55,9 @@ nonce-reservation layer is needed (DSS-WO-ENG-017 §3B).
 """
 from __future__ import annotations
 
+import math
+import time
+
 from dataclasses import dataclass
 
 from web3 import Web3
@@ -66,7 +69,7 @@ from config import (
     ARB_EXEC_ABI, FLASHBOTS_RPCS, get_chain, execution_enabled,
 )
 from logger import Opportunity
-from tvl import token_price, token_price_evidence
+from tvl import token_price, token_price_evidence, _PRICE_EVIDENCE_MAX_AGE_SECONDS
 from optimizer import get_optimal_amount, _get_amount_out
 from utils.serializer import serialize
 from .lender import (  # select_lender is no longer called at execution time (DSS-WO-ENG-018 WS-B); kept importable so existing patch targets remain valid
@@ -224,6 +227,63 @@ class ArbExecutor:
         except (TypeError, ValueError):
             return None
         return value if value > 0 else None
+
+    def _sign_evidence_stale_reason(self, meta: dict) -> "str | None":
+        """R5-A: revalidate THE price observations the final economics check
+        consumed, immediately before signing.
+
+        ``final_price_evidence`` preserves the exact profit-token and
+        wrapped-native observations (source, timestamp) used by
+        ``_final_economics_check``. Their source timestamps are compared
+        against the SAME ``_PRICE_EVIDENCE_MAX_AGE_SECONDS`` horizon the
+        evidence boundary enforces — an observation that crossed the
+        horizon between its read and the signature (during the check, or
+        under any delay) refuses here. Missing, non-finite, future-dated
+        or expired timestamps all refuse — enrichment-time prices are
+        never resurrected, and no replacement prices are fetched after the
+        economics have been calculated (a replacement basis would require
+        a fresh economics and fee-budget calculation). Returns the refusal
+        reason, or None when every observation is still verifiably fresh.
+        """
+        evidence = meta.get("final_price_evidence")
+        if not isinstance(evidence, dict) or not evidence:
+            return (
+                "sign-time price evidence record missing (R5-A) — the final "
+                "check's observations cannot be revalidated, refusing to sign"
+            )
+        try:
+            now = time.time()
+        except Exception:
+            return "system clock unavailable at signing (R5-A)"
+        horizon = _PRICE_EVIDENCE_MAX_AGE_SECONDS
+        for label in ("profit_token", "native"):
+            entry = evidence.get(label)
+            if not isinstance(entry, dict) or not entry:
+                return (
+                    f"sign-time price evidence missing for {label} "
+                    "(R5-A) — refusing to sign on unverifiable observations"
+                )
+            ts = entry.get("timestamp")
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)) \
+                    or not math.isfinite(ts):
+                return (
+                    f"sign-time price timestamp invalid (non-numeric or "
+                    f"non-finite) for {label} (R5-A) — refusing to sign"
+                )
+            if ts > now:
+                return (
+                    f"sign-time price timestamp is future-dated for {label} "
+                    "(R5-A) — refusing to sign on impossible observations"
+                )
+            age = now - ts
+            if age > horizon:
+                return (
+                    f"sign-time price observation for {label} EXPIRED: age "
+                    f"{age:.1f}s exceeds the {horizon:.0f}s freshness horizon "
+                    "(R5-A) — refusing to sign stale evidence, candidate "
+                    "retained for pipeline revalidation"
+                )
+        return None
 
     def _break_even_budget(self, meta: dict, *, price: "float | None" = None,
                            native_price: "float | None" = None) -> tuple:
@@ -1167,6 +1227,24 @@ class ArbExecutor:
             log.debug(f"Skipping: final economics re-check failed | {reason}")
             return [None] * 4 if for_batch else None
         log.debug(f"Final economics re-check passed | {reason}")
+
+        # ── Step 5e (R5-A): LAST-MOMENT evidence-validity re-check. The price
+        # observations were read before the final economics check; a check
+        # (or any delay) can push an observation past the freshness horizon
+        # before the signature is produced. The EXACT observations the final
+        # check consumed are preserved in ``final_price_evidence`` — their
+        # source timestamps are revalidated against the SAME
+        # ``_PRICE_EVIDENCE_MAX_AGE_SECONDS`` horizon immediately before
+        # signing. Missing, non-finite, future-dated or expired timestamps
+        # refuse: the candidate is retained for pipeline revalidation and NO
+        # replacement prices are fetched here — replacement observations
+        # would require a fresh economics and fee-budget calculation, not a
+        # silent swap under an already-computed decision. Enrichment-time
+        # prices are never resurrected as current evidence.
+        stale_reason = self._sign_evidence_stale_reason(meta)
+        if stale_reason:
+            log.debug("Skipping: %s", stale_reason)
+            return [None] * 4 if for_batch else None
 
         # ── Step 6: Sign (signer enforces switch/chain/custody) ───────────────
         raw_tx = sign_transaction(self.w3, tx, chain_id=self.chain_id)

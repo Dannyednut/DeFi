@@ -353,12 +353,14 @@ class TestRepaymentTiedToActualBorrow(unittest.TestCase, _ExecutorHarness):
         pre-sign check uses is mulUp(4_000_000 × 0.5%) = 20_000 — never the
         stale metadata amount."""
         opp = _base_opp(validated_mode=0)
+        # resolve the REAL class BEFORE patching — an inner import inside
+        # the fake would resolve to the patch itself and recurse forever
+        from optimizer.execution_economics import ExecutionEconomics as _RealEE
         captured = {}
 
         def fake_ee(**kw):
             captured.update(kw)
-            from optimizer.execution_economics import ExecutionEconomics
-            return ExecutionEconomics(**kw)
+            return _RealEE(**kw)
 
         self.set_requote(amount=4_000_000, profit=20 * W, mode=0)
         with patch("optimizer.execution_economics.ExecutionEconomics",

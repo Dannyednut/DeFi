@@ -88,7 +88,7 @@ def _validator_w3(*, quote=None):
     w3.to_checksum_address = lambda v: v
     w3.eth.block_number = CONTEXT_BLOCK
     w3.eth.get_block.return_value = {"number": CONTEXT_BLOCK,
-                                     "hash": "0x" + "b" * 32}
+                                     "hash": "0x" + "ab" * 32}
     w3.eth.estimate_gas.return_value = 100_000
     contract = w3.eth.contract.return_value
     if quote is not None:
@@ -133,6 +133,8 @@ def _base_opp(*, is_mempool=False, validated_mode=1, extra=None):
             "protocols": ["uniswap_v2", "uniswap_v2"],
             "versions": ["v2", "v3"],
             "validation_block": CONTEXT_BLOCK,
+            "validation_block_hash": "0x" + "ab" * 32,
+            "quote_returned": True,
             "balancer_flash_loan_fee_wad": 5_000_000_000_000_000,
             "gas_price_wei": 102_000_000_000,
             "gas_fee_envelope": {"base_fee_wei": 100_000_000_000,
@@ -186,6 +188,22 @@ class _ExecutorHarness:
         # R3-B: the pre-sign requote the executor performs — the contract's
         # (Data arb, profit) return with the CURRENT borrow (overridable).
         self.set_requote(amount=4_000_000, profit=20 * W)
+        # R4 harness evidence: canonical validation-block read (R4-C), live
+        # Balancer collector WAD read (R4-B), current pre-sign price
+        # observations within the freshness horizon (R4-A).
+        self.executor.w3.eth.get_block.return_value = {
+            "number": 100, "hash": "0x" + "ab" * 32}
+        patch("executor.executor.balancer_flash_loan_fee_wad",
+              return_value=5_000_000_000_000_000).start()
+        from config import get_chain as _gc
+        _native_addr = _gc(ETHEREUM).wrapped_native
+        def _fresh_ev(addr):
+            is_native = str(addr).lower() == str(_native_addr).lower()
+            pv = 3000.0 if is_native else 3000.0
+            return {"price_usd": pv, "source": "binance",
+                    "timestamp": 10**9, "age_seconds": 1.0, "sources": []}
+        patch("executor.executor.token_price_evidence",
+              side_effect=_fresh_ev).start()
 
     def disarm(self):
         self._env.stop()

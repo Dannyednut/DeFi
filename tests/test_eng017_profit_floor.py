@@ -103,6 +103,7 @@ def _opp(*, is_mempool: bool, token_in: str, floor: int | None = None,
         "quote_amount_in_raw": 10**18,
         "quote_amount_in_mode": 1,
         "validation_block": 100,
+        "validation_block_hash": "0x" + "ab" * 32, "quote_returned": True, "quote_returned": True,
         "gas_price_wei": 102_000_000_000,
         "gas_fee_envelope": {"base_fee_wei": 100_000_000_000, "priority_fee_wei": 2_000_000_000, "effective_gas_price_wei": 102000000000, "max_fee_per_gas_wei": 122_000_000_000},
             # R1-D/§R1-F: canonical economics evidence + the approved fee envelope the
@@ -215,6 +216,22 @@ class _EnabledExecutorTestMixin:
         self.executor.w3.eth.block_number = 100
         self.executor._arb_exec.functions.yieldOut.return_value.call.return_value = (
             (2_500_000, 10**24, [], [], [], "", 1), 10**24)
+        # R4 harness evidence: canonical validation-block read (R4-C), live
+        # Balancer collector WAD read (R4-B), current pre-sign price
+        # observations within the freshness horizon (R4-A).
+        self.executor.w3.eth.get_block.return_value = {
+            "number": 100, "hash": "0x" + "ab" * 32}
+        patch("executor.executor.balancer_flash_loan_fee_wad",
+              return_value=5_000_000_000_000_000).start()
+        from config import get_chain as _gc
+        _native_addr = _gc(SEPOLIA).wrapped_native
+        def _fresh_ev(addr, _pp=1000000000000000.0):
+            is_native = str(addr).lower() == str(_native_addr).lower()
+            p = 3000.0 if is_native else _pp
+            return {"price_usd": p, "source": "binance",
+                    "timestamp": 10**9, "age_seconds": 1.0, "sources": []}
+        patch("executor.executor.token_price_evidence",
+              side_effect=_fresh_ev).start()
         self.executor.use_flashbots = False
 
 

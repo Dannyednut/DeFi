@@ -321,6 +321,7 @@ class TestRealMempoolRouteEvidence(unittest.TestCase):
         opp = _real_mempool_pending()
         opp.metadata.update({
             "validated_lender_mode": 1,
+            "quote_amount_in_raw": 2_500_000, "quote_amount_in_mode": 1,
             "validated_profit_floor_wei": 700_000,
             "competition_level": "low",
         })
@@ -353,6 +354,7 @@ class TestMempoolAmountSelectionParity(unittest.TestCase):
         opp.competition_level = "medium"
         opp.metadata.update({
             "validated_lender_mode": 1,
+            "quote_amount_in_raw": 2_500_000, "quote_amount_in_mode": 1,
             "validated_profit_floor_wei": 700_000,
             "competition_level": "medium",
         })
@@ -437,6 +439,7 @@ def _econ_opp(extra=None):
             "gas_price_wei": 2_000_000_000,
             "root_token": WETH,
             "validated_lender_mode": 1,
+            "quote_amount_in_raw": 2_500_000, "quote_amount_in_mode": 1,
             **(extra or {}),
         },
     )
@@ -534,6 +537,22 @@ class _R1ExecutorHarness:
         self.executor.w3.eth.block_number = 100
         self.executor._arb_exec.functions.yieldOut.return_value.call.return_value = (
             (2_500_000, 10**24, [], [], [], "", 1), 10**24)
+        # R4 harness evidence: canonical validation-block read (R4-C), live
+        # Balancer collector WAD read (R4-B), current pre-sign price
+        # observations within the freshness horizon (R4-A).
+        self.executor.w3.eth.get_block.return_value = {
+            "number": 100, "hash": "0x" + "ab" * 32}
+        patch("executor.executor.balancer_flash_loan_fee_wad",
+              return_value=5_000_000_000_000_000).start()
+        from config import get_chain as _gc
+        _native_addr = _gc(SEPOLIA).wrapped_native
+        def _fresh_ev(addr, _pp=3000.0):
+            is_native = str(addr).lower() == str(_native_addr).lower()
+            p = 3000.0 if is_native else _pp
+            return {"price_usd": p, "source": "binance",
+                    "timestamp": 10**9, "age_seconds": 1.0, "sources": []}
+        patch("executor.executor.token_price_evidence",
+              side_effect=_fresh_ev).start()
         self.executor.use_flashbots = False
 
     def disarm(self):
@@ -560,8 +579,9 @@ class TestFlashbotsSimGasRecheck(unittest.TestCase, _R1ExecutorHarness):
                 "is_mempool": True, "trigger_tx": "", "execution_simulated": True,
                 "execution_ready": True, "execution_supported": True,
                 "validated_profit_floor_wei": 20_000_000_000_000_000,
-                "validated_gas_units": 100_000, "validated_lender_mode": 1, "fees_pip": [3000, 3000],
+                "validated_gas_units": 100_000, "validated_lender_mode": 1, "quote_amount_in_raw": 2_500_000, "quote_amount_in_mode": 1, "quote_returned": True, "fees_pip": [3000, 3000],
             "validation_block": 100,
+            "validation_block_hash": "0x" + "ab" * 32, "quote_returned": True,
                 "gas_price_wei": 102_000_000_000,
                 "gas_fee_envelope": dict(ENVELOPE),
                 "execution_economics": dict(ECON),
@@ -632,6 +652,7 @@ class TestBaseL1FeeAccounting(unittest.TestCase, _R1ExecutorHarness):
                 "l1_data_fee_wei": 42_000_000_000_000,   # oracle evidence (wei)
                 "root_token": WETH,
                 "validated_lender_mode": 1,
+            "quote_amount_in_raw": 2_500_000, "quote_amount_in_mode": 1,
             },
         )
         with patch("optimizer.opportunity_economics.token_price_evidence", return_value=_price_ev(3000.0)), \
@@ -656,6 +677,7 @@ class TestBaseL1FeeAccounting(unittest.TestCase, _R1ExecutorHarness):
                 "gas_price_wei": 2_000_000_000,
                 "root_token": WETH,
                 "validated_lender_mode": 1,
+            "quote_amount_in_raw": 2_500_000, "quote_amount_in_mode": 1,
                 # NO l1_data_fee_wei and NO unresolved flag → engine never
                 # established the complete fee → economics unresolved
             },
@@ -707,6 +729,7 @@ class TestArbitrumNoDoubleCount(unittest.TestCase):
                 "gas_price_wei": 2_000_000_000,
                 "root_token": WETH,
                 "validated_lender_mode": 1,
+            "quote_amount_in_raw": 2_500_000, "quote_amount_in_mode": 1,
                 # deliberately NO l1_data_fee_wei — the model must not need it
             },
         )
@@ -811,7 +834,7 @@ class TestSharedEnvelopeConstruction(unittest.TestCase, _R1ExecutorHarness):
                 "is_mempool": True, "trigger_tx": "", "execution_simulated": True,
                 "execution_ready": True, "execution_supported": True,
                 "validated_profit_floor_wei": 50_600_000_000_000_000_000,
-                "validated_gas_units": 100_000, "validated_lender_mode": 1, "fees_pip": [3000, 3000],
+                "validated_gas_units": 100_000, "validated_lender_mode": 1, "quote_amount_in_raw": 2_500_000, "quote_amount_in_mode": 1, "quote_returned": True, "fees_pip": [3000, 3000],
                 # NO carried envelope; approval price was 102 gwei
                 "gas_price_wei": 102_000_000_000,
                 "execution_economics": dict(ECON),

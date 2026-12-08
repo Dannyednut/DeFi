@@ -229,18 +229,35 @@ class PriceOracle:
     ) -> asyncio.Task:
         """Launch background price refresh task.
 
-        DSS-WO-ENG-018-R3 §R3-D: the default cadence is
+        DSS-WO-ENG-018-R3 §R3-D + R4 §R4-E: the default cadence is
         ``_REFRESH_INTERVAL_SECONDS`` (45s) — strictly INSIDE the 60s
         freshness horizon the execution-economics boundary
-        (tvl.token_price_evidence) enforces, so a token observed by this
-        loop can genuinely stay within the permitted observation age during
-        normal operation. The previous 300s default left prices up to 5×
-        older than the horizon the economics accept.
+        (tvl.token_price_evidence) enforces.
+
+        Cadence semantics (R4-E): refreshes are scheduled against a FIXED
+        DEADLINE — the next cycle starts at (previous START + interval), so
+        the duration of a refresh (network round trips, rate-limit
+        backoffs) does NOT silently extend the interval between refresh
+        STARTS on top of itself.
+
+        HONEST LIMITATION — this is best-effort, not a guarantee: an
+        observation is only as old as (refresh duration + interval), so a
+        slow or backed-off cycle CAN still leave observations older than
+        the horizon. The freshness GUARANTEE deliberately lives at the
+        CONSUMPTION boundary, not the scheduler:
+        ``tvl.token_price_evidence`` refuses every observation older than
+        the horizon and triggers a real on-demand refresh
+        (``PriceOracle.refresh_price_sync``) before an execution decision —
+        proven by the deterministic boundary tests. The maximum accepted
+        price age is NOT increased to improve candidate availability; assets
+        without trustworthy provenance stay unresolved and visible.
         """
         if interval_seconds is None:
             interval_seconds = _REFRESH_INTERVAL_SECONDS
         async def _loop():
-            first = True
+            # R4-E: deadline-based cadence — measure from the START of each
+            # cycle, not its completion.
+            deadline = time.monotonic() + interval_seconds
             while True:
                 try:
                     tokens = list(graph.tokens)
@@ -251,12 +268,11 @@ class PriceOracle:
                     return
                 except Exception as e:
                     log.warning(f"Background refresh error: {e}")
-                
-                if first:
-                    first = False
-                    await asyncio.sleep(30)
-                else:
-                    await asyncio.sleep(interval_seconds)
+
+                now = time.monotonic()
+                await asyncio.sleep(max(0.0, deadline - now))
+                # drift-corrected: the next deadline stays on the fixed grid
+                deadline += interval_seconds
         
         self._refresh_task = asyncio.create_task(_loop(), name="price_oracle_refresh")
         return self._refresh_task

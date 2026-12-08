@@ -66,7 +66,7 @@ from config import (
     ARB_EXEC_ABI, FLASHBOTS_RPCS, get_chain, execution_enabled,
 )
 from logger import Opportunity
-from tvl import token_price
+from tvl import token_price, token_price_evidence
 from optimizer import get_optimal_amount, _get_amount_out
 from utils.serializer import serialize
 from .lender import (  # select_lender is no longer called at execution time (DSS-WO-ENG-018 WS-B); kept importable so existing patch targets remain valid
@@ -225,7 +225,8 @@ class ArbExecutor:
             return None
         return value if value > 0 else None
 
-    def _break_even_budget(self, meta: dict) -> tuple:
+    def _break_even_budget(self, meta: dict, *, price: "float | None" = None,
+                           native_price: "float | None" = None) -> tuple:
         """The opportunity's remaining profit budget in native wei, plus the
         reserved L1 data fee (DSS-WO-ENG-018-R1 §R1-F).
 
@@ -237,13 +238,20 @@ class ArbExecutor:
         evidence cannot support a budget — the caller then builds without
         the clamp only if the canonical gate has already approved the
         candidate.
+
+        R4-A: the pre-sign re-check passes the CURRENT pre-sign price
+        evidence (``price`` / ``native_price``) so the opportunity-specific
+        fee budget is recomputed against the observations the signing
+        decision actually uses — never the enrichment-time prices alone.
         """
         econ = meta.get("execution_economics") or {}
         try:
             net_token = int(econ["deterministic_net_token"])
-            price = float(econ["profit_token_price_usd"])
+            if price is None:
+                price = float(econ["profit_token_price_usd"])
             decimals = int(econ["profit_token_decimals"])
-            native_price = float(econ["native_price_usd"])
+            if native_price is None:
+                native_price = float(econ["native_price_usd"])
         except (KeyError, TypeError, ValueError):
             return None, 0
         if price <= 0 or native_price <= 0 or decimals < 0:
@@ -258,22 +266,27 @@ class ArbExecutor:
 
     def _requote_actual_borrow(self, opp: Opportunity, token_in: str,
                                fees_pip: list, mode: int, meta: dict):
-        """R3-B: requote the candidate at the CURRENT state with the SAME
-        amount-selection policy the final transaction uses (``amountIn = 0``
-        — the contract's _determineBorrow computes the optimal borrow), so
-        the repayment economics are tied to the borrow the candidate will
-        ACTUALLY use — never a previous quote's amount read from stale
-        metadata.
+        """R3-B + R4-B: requote the candidate at the CURRENT state with the
+        SAME amount-selection policy the final transaction uses
+        (``amountIn = 0`` — the contract's _determineBorrow computes the
+        optimal borrow), so the repayment economics are tied to the borrow
+        the candidate will ACTUALLY use — never a previous quote's amount
+        read from stale metadata.
 
-        Returns ``(amount_in_raw, profit_wei, loan_fee_wei)`` or ``None``
-        when the actual borrow or its fee cannot be established reliably
-        (economics stay unresolved; the caller refuses to sign):
+        Returns ``(amount_in_raw, profit_wei, loan_fee_wei, pre_sign_wad,
+        validated_wad)`` or ``None`` when the actual borrow or its fee
+        cannot be established reliably (economics stay unresolved; the
+        caller refuses to sign):
 
-        * mode 0 — ``loan_fee_wei`` is the R2 mulUp ceiling fee over the
-          FRESH borrow (fee WAD from the validated evidence, else
-          re-resolved through the existing on-chain lookup);
+        * mode 0 — the CURRENT ProtocolFeesCollector fee percentage is
+          resolved THROUGH THE EXISTING on-chain lookup at the pre-sign
+          boundary (R4-B) — an earlier WAD recorded in metadata is kept as
+          provenance only and is NEVER reused as if it were current; the
+          fee is the R2 ``mulUp`` ceiling over the FRESH borrow with the
+          CURRENT WAD. A failed live read refuses (no fallback to the
+          earlier value);
         * mode 1 — ``loan_fee_wei`` is 0 (a pool flash swap carries no
-          Balancer flash-loan fee).
+          Balancer flash-loan fee) and both WADs are None.
         """
         try:
             raw = (
@@ -291,22 +304,27 @@ class ArbExecutor:
             if amount_in_raw <= 0 or profit_wei <= 0:
                 return None
             if mode == 0:
-                wad = meta.get("balancer_flash_loan_fee_wad")
-                if wad is None:
-                    wad = balancer_flash_loan_fee_wad(self.w3, self.chain_id)
-                if wad is None:
-                    return None  # the fee cannot be established — unresolved
-                loan_fee_wei = balancer_flash_loan_fee_amount(amount_in_raw, int(wad))
+                validated_wad = meta.get("balancer_flash_loan_fee_wad")
+                # R4-B: the CURRENT fee percentage — resolved live, even when
+                # an earlier WAD exists in metadata. The earlier value
+                # describes the state at enrichment; the contract will charge
+                # the collector's CURRENT percentage at execution.
+                pre_sign_wad = balancer_flash_loan_fee_wad(self.w3, self.chain_id)
+                if pre_sign_wad is None:
+                    return None  # live fee unreadable — fail closed, never reuse
+                loan_fee_wei = balancer_flash_loan_fee_amount(amount_in_raw, int(pre_sign_wad))
             else:
+                validated_wad, pre_sign_wad = None, None
                 loan_fee_wei = 0
-            return amount_in_raw, profit_wei, loan_fee_wei
+            return amount_in_raw, profit_wei, loan_fee_wei, pre_sign_wad, validated_wad
         except Exception as exc:
             log.debug("R3-B requote failed: %s", exc)
             return None
 
     def _final_economics_check(self, meta: dict, *, gas_units_for_cost: int,
                                calldata: bytes, approved_envelope: FeeEnvelope | None,
-                               loan_fee_override: int | None = None) -> tuple:
+                               loan_fee_override: int | None = None,
+                               fresh_prices: "dict | None" = None) -> tuple:
         """Pre-sign re-check of canonical net profit on the EXACT transaction
         about to be signed (DSS-WO-ENG-018-R1 §R1-D/§R1-F).
 
@@ -325,17 +343,33 @@ class ArbExecutor:
         be signed or submitted.
         """
         econ = meta.get("execution_economics") or {}
+        # DSS-WO-ENG-018-R4 §R4-A: the prices the signing decision uses come
+        # from the CURRENT pre-sign evidence (source+timestamp verified
+        # within the freshness horizon by the caller) — the enrichment-time
+        # prices stored in metadata are never reused as current evidence at
+        # the signing boundary.
+        if (not isinstance(fresh_prices, dict)
+                or not fresh_prices.get("profit_token")
+                or not fresh_prices.get("native")):
+            return False, (
+                "pre-sign price freshness evidence unavailable (R4-A) — "
+                "expired, missing or unverifiable price observations are "
+                "never reused as current evidence; refresh failed or no "
+                "reliable market observation"
+            )
         try:
             gross_token = int(econ["gross_profit_token"])
             gas_price_wei = int(econ["gas_price_wei"])
             protocol = int(econ["protocol_cost_token"])
             tip = int(econ["builder_tip_token"])
             buffer = int(econ["execution_buffer_token"])
-            price = float(econ["profit_token_price_usd"])
+            price = float(fresh_prices["profit_token"]["price_usd"])
             decimals = int(econ["profit_token_decimals"])
-            native_price = float(econ["native_price_usd"])
+            native_price = float(fresh_prices["native"]["price_usd"])
         except (KeyError, TypeError, ValueError):
             return False, "canonical economics evidence unavailable for the final re-check"
+        if price <= 0 or native_price <= 0:
+            return False, "pre-sign price evidence invalid (R4-A)"
 
         # DSS-WO-ENG-018-R3 §R3-B: the loan fee comes from the FRESH requote
         # of the actual borrow at the current state — never from the stale
@@ -394,8 +428,11 @@ class ArbExecutor:
                 f"final exact-simulation economics net ${net_usd:.6f} below the configured "
                 f"minimum ${MIN_PROFIT_USD:.2f} — candidate not submitted (R1 §R1-D)"
             )
-        # The EXPECTED spend must also fit the break-even budget.
-        budget_native, l1_reserved = self._break_even_budget(meta)
+        # The EXPECTED spend must also fit the break-even budget — recomputed
+        # against the CURRENT pre-sign prices (R4-A), so a refreshed price
+        # basis re-derives the opportunity-specific budget, not the stale one.
+        budget_native, l1_reserved = self._break_even_budget(
+            meta, price=price, native_price=native_price)
         if budget_native is not None and gas_native > budget_native:
             return False, (
                 f"expected spend {gas_native} wei exceeds the remaining profit budget "
@@ -591,6 +628,41 @@ class ArbExecutor:
             )
             return [None] * 4 if for_batch else None
 
+        # ── R4-D: complete quote-mode evidence. A successful validated quote
+        # must identify the lender mode its resolved amount belongs to and be
+        # explicitly recorded as RETURNED. Missing or contradictory evidence
+        # fails closed BEFORE transaction construction — a resolved amount
+        # without its mode (or with a mode contradicting the validated
+        # lender mode) is stale/mixed evidence, never a construction basis.
+        validated_mode = meta.get("validated_lender_mode")
+        quote_raw = meta.get("quote_amount_in_raw")
+        quote_mode = meta.get("quote_amount_in_mode")
+        if not meta.get("quote_returned"):
+            log.debug(
+                "Skipping: the quote is not recorded as RETURNED — no "
+                "amount evidence exists, failing closed (R4-D)"
+            )
+            return [None] * 4 if for_batch else None
+        if quote_raw is None or int(quote_raw) <= 0:
+            log.debug(
+                "Skipping: validated quote amount missing/non-positive — "
+                "no resolved borrow evidence, failing closed (R4-D)"
+            )
+            return [None] * 4 if for_batch else None
+        if quote_mode is None:
+            log.debug(
+                "Skipping: quote mode evidence missing — the resolved amount "
+                "does not identify its lender mode, failing closed (R4-D)"
+            )
+            return [None] * 4 if for_batch else None
+        if int(quote_mode) != int(validated_mode):
+            log.debug(
+                "Skipping: quote mode %s contradicts the validated lender "
+                "mode %s — mixed stale evidence, failing closed (R4-D)",
+                quote_mode, validated_mode,
+            )
+            return [None] * 4 if for_batch else None
+
         # ── R3-E: validated-context reconciliation — construction can never
         # extend an older validation's lifetime. The validator simulated the
         # candidate at ``validation_block`` with ``validUntilBlock =
@@ -604,6 +676,34 @@ class ArbExecutor:
             log.debug(
                 "Skipping: no validated context (validation_block absent) — "
                 "construction cannot establish a validUntil window (R3-E)"
+            )
+            return [None] * 4 if for_batch else None
+        # ── R4-C: canonical validation block hash. A block NUMBER alone does
+        # not prove the validated state is the chain's canonical state at
+        # that height (a reorged/uncles side-block can share the height).
+        # The stored hash must match the canonical block read at the
+        # recorded validation height.
+        validation_hash = meta.get("validation_block_hash")
+        if not validation_hash:
+            log.debug(
+                "Skipping: validated block hash absent — a block number "
+                "alone is not canonical-state evidence, failing closed "
+                "(R4-C)"
+            )
+            return [None] * 4 if for_batch else None
+        try:
+            canonical_block = self.w3.eth.get_block(int(validation_block))
+            canonical_raw = (canonical_block or {}).get("hash") if hasattr(canonical_block, "get") else getattr(canonical_block, "hash", None)
+        except Exception:
+            canonical_raw = None
+        def _norm_hash(h):
+            s = h.hex() if hasattr(h, "hex") and not isinstance(h, str) else str(h)
+            return s.lower().replace("0x", "", 1) if s.lower().startswith("0x") else s.lower()
+        if canonical_raw is None or _norm_hash(canonical_raw) != _norm_hash(validation_hash):
+            log.debug(
+                "Skipping: validated context hash mismatch or unreadable at "
+                "block %s — the validated state is not the canonical chain "
+                "state, failing closed (R4-C)", validation_block,
             )
             return [None] * 4 if for_batch else None
         try:
@@ -975,7 +1075,8 @@ class ArbExecutor:
                 "to sign (R3-B)"
             )
             return [None] * 4 if for_batch else None
-        requote_amount, requote_profit, loan_fee_wei = requote
+        (requote_amount, requote_profit, loan_fee_wei,
+         pre_sign_wad, validated_wad) = requote
         if requote_profit < int(arb_data["minProfit"]):
             log.debug(
                 "Skipping: requoted profit %d below the validated floor %d at "
@@ -985,16 +1086,60 @@ class ArbExecutor:
             return [None] * 4 if for_batch else None
         # Preserve the validated amount/mode evidence AND the fresh requote
         # evidence together — the requote record makes the actual-borrow basis
-        # visible in research/shadow and audit trails.
+        # visible in research/shadow and audit trails. R4-B: the fee WAD used
+        # is the CURRENT collector read (pre_sign_wad); the earlier validated
+        # WAD is kept separately as provenance, never silently reused.
         meta["execution_requote"] = {
-            "policy": "amountIn=0 requote at current state (R3-B)",
+            "policy": "amountIn=0 requote at current state (R3-B/R4-B)",
             "validated_amount_in_raw": meta.get("quote_amount_in_raw"),
             "validated_mode": meta.get("validated_lender_mode"),
             "amount_in_raw": requote_amount,
             "profit_wei": requote_profit,
             "loan_fee_wei": loan_fee_wei,
             "mode": int(lender.mode),
+            "pre_sign_wad": pre_sign_wad,
+            "validated_wad": validated_wad,
         }
+
+        # ── Step 5d (R4-A): pre-sign price freshness. The economics were
+        # priced at enrichment; at the SIGNING boundary the CURRENT oracle
+        # observations decide. token_price_evidence (R3-C/R3-D) verifies the
+        # source timestamp is inside the accepted freshness horizon and
+        # triggers a REAL refresh through the existing oracle for a stale
+        # asset; None means no reliable fresh observation — the expired or
+        # missing enrichment observation is NEVER reused as current
+        # evidence. The final re-check recomputes net profit AND the
+        # opportunity-specific fee budget against these current values, and
+        # the source/timestamp actually used are preserved in the record.
+        profit_token_addr = meta.get("root_token") or token_in
+        try:
+            native_token_addr = get_chain(self.chain_id).wrapped_native
+        except Exception:
+            native_token_addr = None
+        p_ev = token_price_evidence(profit_token_addr)
+        n_ev = token_price_evidence(native_token_addr) if native_token_addr else None
+        if not p_ev or not n_ev:
+            log.debug(
+                "Skipping: pre-sign price freshness evidence unavailable for "
+                "profit/native tokens (expired, missing or refresh failed) — "
+                "stale economics are never signed, candidate retained for "
+                "revalidation (R4-A)"
+            )
+            return [None] * 4 if for_batch else None
+        meta["final_price_evidence"] = {
+            "basis": "current eligible oracle observations at the signing boundary (R4-A)",
+            "profit_token": {"token": profit_token_addr,
+                             "price_usd": float(p_ev["price_usd"]),
+                             "source": p_ev["source"],
+                             "timestamp": float(p_ev["timestamp"]),
+                             "age_seconds": float(p_ev["age_seconds"])},
+            "native": {"token": native_token_addr,
+                       "price_usd": float(n_ev["price_usd"]),
+                       "source": n_ev["source"],
+                       "timestamp": float(n_ev["timestamp"]),
+                       "age_seconds": float(n_ev["age_seconds"])},
+        }
+        fresh_prices = {"profit_token": p_ev, "native": n_ev}
 
         # ── Step 5b (R1 §R1-D/§R1-F): FINAL economics re-check on the EXACT
         # transaction about to be signed. Gas evidence: the Flashbots
@@ -1016,6 +1161,7 @@ class ArbExecutor:
             calldata=built_calldata,
             approved_envelope=approved_envelope,
             loan_fee_override=loan_fee_wei,
+            fresh_prices=fresh_prices,
         )
         if not ok:
             log.debug(f"Skipping: final economics re-check failed | {reason}")

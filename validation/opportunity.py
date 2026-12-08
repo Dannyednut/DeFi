@@ -291,9 +291,47 @@ class OpportunityValidator:
 
         # Preserve the contract's own profitability guard while allowing a
         # controlled amount of state drift between quote and full execution.
+        # DSS-WO-ENG-018-R3 §R3-A: Stage 2/3/4 must simulate the ACTUAL
+        # final-transaction amount-selection policy. The executor builds with
+        # ``amountIn = 0`` (the contract's _determineBorrow computes the
+        # optimal borrow at execution state), so the full swap simulation
+        # here PRESERVES amountIn = 0 — the internal yieldOut re-derives the
+        # borrow at the simulated state and Exec.sol guards it with the same
+        # validated floor. The resolved quote amount (ad[0]) is retained
+        # SEPARATELY as quote evidence (amount_in_raw); substituting it into
+        # the simulated transaction would validate a policy the executor
+        # never uses. A quote that resolved NO borrow is invalid evidence —
+        # fail closed before Stage 2.
+        if amount_in_raw <= 0:
+            return ValidationResult(False, "quote_rejected",
+                                    "yieldOut resolved no borrow amount",
+                                    quote_attempted=True,
+                                    quote_returned=True,
+                                    quote_profit_wei=quote_profit,
+                                    amount_in_raw=amount_in_raw,
+                                    amount_in_token=denomination,
+                                    amount_in_mode=mode,
+                                    quote_method="exec_yieldOut",
+                                    stage_failed="quote_amount")
+        # The quote must describe the mode that was quoted. A contract echo
+        # of a different lender mode is inconsistent evidence — fail closed
+        # instead of simulating one mode while attributing the evidence to
+        # another (R3-A: the Stage-2 simulation must exercise the SAME
+        # lender mode as the validated candidate and the final transaction).
+        if len(ad) > 6 and ad[6] is not None and int(ad[6]) != mode:
+            return ValidationResult(False, "quote_rejected",
+                                    "yieldOut returned an inconsistent lender mode",
+                                    quote_attempted=True,
+                                    quote_returned=True,
+                                    quote_profit_wei=quote_profit,
+                                    amount_in_raw=amount_in_raw,
+                                    amount_in_token=denomination,
+                                    amount_in_mode=mode,
+                                    quote_method="exec_yieldOut",
+                                    stage_failed="quote_mode")
         floor = max(1, quote_profit * self.QUOTE_RETENTION_BPS // 10_000)
         ad_with_floor = (
-            int(ad[0]), floor, list(ad[2]), list(ad[3]), list(ad[4]), ad[5], int(ad[6])
+            0, floor, list(ad[2]), list(ad[3]), list(ad[4]), ad[5], int(mode)
         )
         quote_evidence = dict(
             quote_attempted=True,

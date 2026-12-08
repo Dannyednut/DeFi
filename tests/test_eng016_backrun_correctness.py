@@ -92,6 +92,7 @@ def _mempool_opp(metadata: dict | None = None) -> Opportunity:
         "validated_lender": "pool_flash_swap",
         "gas_price_wei": 2_000_000_000,
         "fees_pip": [3000, 3000],
+        "validation_block": 100,
         "gas_fee_envelope": {"base_fee_wei": 100_000_000_000, "priority_fee_wei": 2_000_000_000, "effective_gas_price_wei": 102000000000, "max_fee_per_gas_wei": 122_000_000_000},
                     # R1-D/§R1-F: canonical economics evidence + the approved fee envelope the
                     # final pre-sign re-check consumes.
@@ -159,6 +160,11 @@ class _EnabledExecutorTestMixin:
         self.addCleanup(self.relay_patch.stop)
 
         self.executor = ArbExecutor(MagicMock(), chain_id=SEPOLIA)
+        # R3 harness evidence (R3-B/R3-E): a resolvable head inside the
+        # validated window, and the pre-sign requote the executor performs.
+        self.executor.w3.eth.block_number = 100
+        self.executor._arb_exec.functions.yieldOut.return_value.call.return_value = (
+            (2_500_000, 10**24, [], [], [], "", 1), 10**24)
         # Sepolia has no FLASHBOTS_RPCS entry → use_flashbots is False;
         # the simulation-refresh test arms it explicitly with a mocked
         # simulation.

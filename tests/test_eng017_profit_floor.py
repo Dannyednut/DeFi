@@ -102,6 +102,7 @@ def _opp(*, is_mempool: bool, token_in: str, floor: int | None = None,
         # the winning quote + its mode) the ordinary construction consumes
         "quote_amount_in_raw": 10**18,
         "quote_amount_in_mode": 1,
+        "validation_block": 100,
         "gas_price_wei": 102_000_000_000,
         "gas_fee_envelope": {"base_fee_wei": 100_000_000_000, "priority_fee_wei": 2_000_000_000, "effective_gas_price_wei": 102000000000, "max_fee_per_gas_wei": 122_000_000_000},
             # R1-D/§R1-F: canonical economics evidence + the approved fee envelope the
@@ -209,6 +210,11 @@ class _EnabledExecutorTestMixin:
         self.addCleanup(amount_patcher.stop)
 
         self.executor = ArbExecutor(MagicMock(), chain_id=SEPOLIA)
+        # R3 harness evidence (R3-B/R3-E): a resolvable head inside the
+        # validated window, and the pre-sign requote the executor performs.
+        self.executor.w3.eth.block_number = 100
+        self.executor._arb_exec.functions.yieldOut.return_value.call.return_value = (
+            (2_500_000, 10**24, [], [], [], "", 1), 10**24)
         self.executor.use_flashbots = False
 
 

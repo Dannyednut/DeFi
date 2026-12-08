@@ -771,7 +771,7 @@ class TestQuoteSizeEvidence(RecorderBase):
                         if quote_raises is not None:
                             raise quote_raises
                         return ((ad_amount_in, 0, ad_tokens, ad_pools,
-                                 ad_fees, ad_tokens[0], 0), profit)
+                                 ad_fees, ad_tokens[0], int(raw[6])), profit)
 
                 return Pending()
 

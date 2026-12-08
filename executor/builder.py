@@ -560,6 +560,7 @@ def build_execute_tx(
     fee_envelope: "FeeEnvelope | None" = None,
     fee_budget_wei: "int | None" = None,
     l1_data_fee_wei: int = 0,
+    valid_until_block: "int | None" = None,
 ) -> dict:
     """
     Build the raw EIP-1559 transaction dict for ArbExec.swap().
@@ -629,11 +630,21 @@ def build_execute_tx(
             )
         max_fee = min(max_fee, affordable_max_fee)
 
-    try:
-        latest = w3.eth.get_block("latest")
-        block_number = latest.get("number", w3.eth.block_number) + 1
-    except Exception:
-        block_number = w3.eth.block_number + 1
+    # DSS-WO-ENG-018-R3 §R3-E: the validUntil window comes from the
+    # VALIDATED context (the executor passes validation_block + 1 — the
+    # validator's own window), never silently from a fresher head: a newer
+    # block must not extend the lifetime of a validation performed against
+    # older state. When no validated context is supplied the builder falls
+    # back to the next head — the executor's R3-E gate refuses to build at
+    # all without one.
+    if valid_until_block is None:
+        try:
+            latest = w3.eth.get_block("latest")
+            block_number = latest.get("number", w3.eth.block_number) + 1
+        except Exception:
+            block_number = w3.eth.block_number + 1
+    else:
+        block_number = int(valid_until_block)
 
     # The authoritative Exec contract (Dannyednut/EVM @ 898fe82f) exposes a
     # single swap entrypoint; the retired variant's swapFast was removed.
@@ -765,7 +776,17 @@ def build_batch_calls(func, arb_contract, opportunities: list) -> tuple:
             arb_data=arb_data,
             force_balancer=False,           # or False
             builder_tip=builder_tip,       # or 0
-            valid_until=opp.block_number+4  # block number
+            # DSS-WO-ENG-018-R3 §R3-E: the batch item's validUntil is the
+            # VALIDATED context's window (validation_block + 1 — the same
+            # window the validator simulated), never a discovery-block
+            # heuristic that could outlive the validation it relies on.
+            # The executor's R3-E gate already refused items whose validated
+            # context the head has moved past.
+            valid_until=int(
+                ((getattr(opp, "metadata", {}) or {}).get("validation_block")
+                 if getattr(opp, "metadata", None) else None)
+                or opp.block_number
+            ) + 1,
         )
         calls.append(call_data)
         total_gas_units += gas_units

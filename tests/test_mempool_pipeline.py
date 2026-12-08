@@ -109,7 +109,17 @@ def test_mempool_backrun_pipeline_end_to_end(monkeypatch):
                        [to_checksum_address(p) for p in tracker_opp.pools],
                        [30, 30, 30], to_checksum_address(tracker_opp.tokens[0]), 0)
     fake_contract = MagicMock()
-    fake_contract.functions.yieldOut.return_value.call.return_value = (arb_data_tuple, contract_quote_profit)
+
+    def _yield_out(raw):
+        # a faithful contract echoes the quoted mode (R3-A consistency guard)
+        ad = (arb_data_tuple[0], arb_data_tuple[1], arb_data_tuple[2],
+              arb_data_tuple[3], arb_data_tuple[4], arb_data_tuple[5],
+              int(raw[6]))
+        inner = MagicMock()
+        inner.call.side_effect = lambda **kw: (ad, contract_quote_profit)
+        return inner
+
+    fake_contract.functions.yieldOut.side_effect = _yield_out
     fake_contract.functions.swap.return_value.build_transaction.return_value = {"data": "0x", "to": ARB_EXEC}
 
     w3v = MagicMock()

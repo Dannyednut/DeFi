@@ -167,55 +167,109 @@ def token_price(addr: str) -> Optional[float]:
 _PRICE_EVIDENCE_MAX_AGE_SECONDS = 60.0
 
 
-def token_price_evidence(addr: str) -> "Optional[dict]":
+def token_price_evidence(addr: str, *, allow_refresh: bool = True) -> "Optional[dict]":
     """CURRENT market-evidence USD price with provenance, or ``None``.
 
-    DSS-WO-ENG-018-R2 §R2-D: the canonical economics boundary must consume
-    prices that are provably CURRENT MARKET OBSERVATIONS. This helper uses
-    the EXISTING price oracle's own source and timestamp information
+    DSS-WO-ENG-018-R2 §R2-D + R3 §R3-C/§R3-D: the canonical economics
+    boundary must consume prices that are provably CURRENT MARKET
+    OBSERVATIONS. This helper uses the EXISTING price oracle's own source
+    and timestamp information
     (PriceOracle.get_price_with_sources) and accepts a price only when:
 
-      * at least one NON-config market source contributed an observation
-        (a cache entry seeded from configuration — source ``"config"`` — is
-        an assumed value, never a market observation);
-      * the newest market observation is within
-        ``_PRICE_EVIDENCE_MAX_AGE_SECONDS`` (``get_price()`` happily returns
-        expired entries while scheduling a refresh — economics must not
-        consume them).
+      * the source is a NON-config MARKET observation (a cache entry seeded
+        from configuration — source ``"config"`` — is an assumed value,
+        never a market observation);
+      * the observation is within ``_PRICE_EVIDENCE_MAX_AGE_SECONDS``
+        (``get_price()`` happily returns expired entries while scheduling a
+        refresh — economics must not consume them);
+      * the price and timestamp are finite, positive numbers (NaN/infinite
+        prices and invalid timestamps are rejected, not blended in).
+
+    DSS-WO-ENG-018-R3 §R3-C: the ACCEPTED PRICE is the value of the one
+    selected eligible market source (highest oracle weight, newest
+    timestamp as tie-break — the oracle's own weight table, no new
+    service). The oracle's weighted aggregate (``agg.price_usd``) is NOT
+    used: ``_update_price`` keeps stale and configuration sources in the
+    blend with reduced weights, so a fresh observation can be accepted
+    while the aggregate is still influenced by values that are not current
+    market evidence. The provenance (``sources``) lists EVERY eligible
+    observation that contributed to the selection — stale and configuration
+    entries appear nowhere.
 
     Graph-metadata and fallback prices carry no source/timestamp provenance
-    and are therefore never returned here. The returned evidence dict is
-    ``{price_usd, source, timestamp, age_seconds}`` — the exact provenance
-    the economics record stamps. ``None`` = no reliable fresh market
-    evidence → callers fail closed (economics unresolved).
+    and are therefore never returned here. ``None`` = no reliable fresh
+    market evidence → callers fail closed (economics unresolved).
 
     No new oracle or pricing service is introduced — this is a strict,
     provenance-aware read of the existing one.
     """
     if _oracle is None:
         return None
+    evidence = _eligible_price_evidence(addr)
+    if evidence is None and allow_refresh:
+        # DSS-WO-ENG-018-R3 §R3-D: trigger a REAL refresh through the
+        # existing oracle before allowing an execution decision on a stale
+        # asset — never silently accept stale evidence, never assume a price.
+        try:
+            refreshed = _oracle.refresh_price_sync(addr)
+        except Exception:
+            refreshed = False
+        if refreshed:
+            evidence = _eligible_price_evidence(addr)
+    return evidence
+
+
+def _eligible_price_evidence(addr: str) -> "Optional[dict]":
+    """Eligibility filter over the oracle's own per-source evidence."""
     try:
         agg = _oracle.get_price_with_sources(addr)
     except Exception:
         return None
     if agg is None or not getattr(agg, "sources", None):
         return None
-    if not getattr(agg, "price_usd", None) or float(agg.price_usd) <= 0:
-        return None
-    market = [s for s in agg.sources
-              if getattr(s, "price", None) is not None and float(s.price) > 0
-              and str(getattr(s, "name", "") or "").lower() not in ("config",)]
-    if not market:
-        return None  # configuration-only cache — not market evidence
-    newest = max(market, key=lambda s: s.timestamp)
-    age = time.time() - float(newest.timestamp)
-    if age < 0 or age > _PRICE_EVIDENCE_MAX_AGE_SECONDS:
-        return None  # stale — get_price() may still serve it; economics must not
+    now = time.time()
+    eligible = []
+    for s in agg.sources:
+        name = str(getattr(s, "name", "") or "")
+        if name.lower() in ("config",):
+            continue  # configuration seeding is never market evidence
+        price = getattr(s, "price", None)
+        ts = getattr(s, "timestamp", None)
+        if isinstance(price, bool) or not isinstance(price, (int, float)):
+            continue
+        price = float(price)
+        if not math.isfinite(price) or price <= 0:
+            continue  # NaN / inf / non-positive — rejected, never blended
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            continue
+        ts = float(ts)
+        if not math.isfinite(ts) or ts <= 0:
+            continue  # invalid timestamp — rejected
+        age = now - ts
+        if age < 0 or age > _PRICE_EVIDENCE_MAX_AGE_SECONDS:
+            continue  # stale (or future) — get_price() may still serve it
+        try:
+            weight = float(_oracle._get_source_weight(name))
+        except Exception:
+            weight = 0.1
+        eligible.append({
+            "source": name,
+            "price_usd": price,
+            "timestamp": ts,
+            "age_seconds": age,
+            "weight": weight,
+        })
+    if not eligible:
+        return None  # config-only, all-stale or invalid evidence
+    # The oracle's OWN weight table selects the observation whose value is
+    # used (newest timestamp breaks weight ties) — no new pricing logic.
+    selected = max(eligible, key=lambda e: (e["weight"], e["timestamp"]))
     return {
-        "price_usd": float(agg.price_usd),
-        "source": str(newest.name),
-        "timestamp": float(newest.timestamp),
-        "age_seconds": age,
+        "price_usd": selected["price_usd"],
+        "source": selected["source"],
+        "timestamp": selected["timestamp"],
+        "age_seconds": selected["age_seconds"],
+        "sources": eligible,  # every contributing observation
     }
 
 

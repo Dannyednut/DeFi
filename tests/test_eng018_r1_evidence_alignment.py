@@ -529,6 +529,11 @@ class _R1ExecutorHarness:
                            return_value=RelayResult(success=True, tx_hash="0xabc",
                                                     method="flashbots")).start()
         self.executor = ArbExecutor(MagicMock(), chain_id=SEPOLIA)
+        # R3 harness evidence (R3-B/R3-E): a resolvable head inside the
+        # validated window, and the pre-sign requote the executor performs.
+        self.executor.w3.eth.block_number = 100
+        self.executor._arb_exec.functions.yieldOut.return_value.call.return_value = (
+            (2_500_000, 10**24, [], [], [], "", 1), 10**24)
         self.executor.use_flashbots = False
 
     def disarm(self):
@@ -556,6 +561,7 @@ class TestFlashbotsSimGasRecheck(unittest.TestCase, _R1ExecutorHarness):
                 "execution_ready": True, "execution_supported": True,
                 "validated_profit_floor_wei": 20_000_000_000_000_000,
                 "validated_gas_units": 100_000, "validated_lender_mode": 1, "fees_pip": [3000, 3000],
+            "validation_block": 100,
                 "gas_price_wei": 102_000_000_000,
                 "gas_fee_envelope": dict(ENVELOPE),
                 "execution_economics": dict(ECON),

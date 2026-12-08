@@ -71,6 +71,7 @@ from optimizer import get_optimal_amount, _get_amount_out
 from utils.serializer import serialize
 from .lender import (  # select_lender is no longer called at execution time (DSS-WO-ENG-018 WS-B); kept importable so existing patch targets remain valid
     LenderChoice, verify_lender_mode, select_lender, get_balancer_vault,
+    balancer_flash_loan_fee_amount, balancer_flash_loan_fee_wad,
 )
 from .builder import (
     build_arb_data, build_execute_tx,
@@ -255,8 +256,57 @@ class ArbExecutor:
         l1_reserved = int(econ.get("l1_data_fee_wei", 0) or 0)
         return budget_native, l1_reserved
 
+    def _requote_actual_borrow(self, opp: Opportunity, token_in: str,
+                               fees_pip: list, mode: int, meta: dict):
+        """R3-B: requote the candidate at the CURRENT state with the SAME
+        amount-selection policy the final transaction uses (``amountIn = 0``
+        — the contract's _determineBorrow computes the optimal borrow), so
+        the repayment economics are tied to the borrow the candidate will
+        ACTUALLY use — never a previous quote's amount read from stale
+        metadata.
+
+        Returns ``(amount_in_raw, profit_wei, loan_fee_wei)`` or ``None``
+        when the actual borrow or its fee cannot be established reliably
+        (economics stay unresolved; the caller refuses to sign):
+
+        * mode 0 — ``loan_fee_wei`` is the R2 mulUp ceiling fee over the
+          FRESH borrow (fee WAD from the validated evidence, else
+          re-resolved through the existing on-chain lookup);
+        * mode 1 — ``loan_fee_wei`` is 0 (a pool flash swap carries no
+          Balancer flash-loan fee).
+        """
+        try:
+            raw = (
+                0,
+                0,
+                [self.w3.to_checksum_address(t) for t in opp.tokens],
+                [self.w3.to_checksum_address(p) for p in opp.pools],
+                [int(x) for x in fees_pip],
+                self.w3.to_checksum_address(token_in),
+                int(mode),
+            )
+            ad, profit = self._arb_exec.functions.yieldOut(raw).call()
+            amount_in_raw = int(ad[0])
+            profit_wei = int(profit)
+            if amount_in_raw <= 0 or profit_wei <= 0:
+                return None
+            if mode == 0:
+                wad = meta.get("balancer_flash_loan_fee_wad")
+                if wad is None:
+                    wad = balancer_flash_loan_fee_wad(self.w3, self.chain_id)
+                if wad is None:
+                    return None  # the fee cannot be established — unresolved
+                loan_fee_wei = balancer_flash_loan_fee_amount(amount_in_raw, int(wad))
+            else:
+                loan_fee_wei = 0
+            return amount_in_raw, profit_wei, loan_fee_wei
+        except Exception as exc:
+            log.debug("R3-B requote failed: %s", exc)
+            return None
+
     def _final_economics_check(self, meta: dict, *, gas_units_for_cost: int,
-                               calldata: bytes, approved_envelope: FeeEnvelope | None) -> tuple:
+                               calldata: bytes, approved_envelope: FeeEnvelope | None,
+                               loan_fee_override: int | None = None) -> tuple:
         """Pre-sign re-check of canonical net profit on the EXACT transaction
         about to be signed (DSS-WO-ENG-018-R1 §R1-D/§R1-F).
 
@@ -278,7 +328,6 @@ class ArbExecutor:
         try:
             gross_token = int(econ["gross_profit_token"])
             gas_price_wei = int(econ["gas_price_wei"])
-            loan = int(econ["flashloan_fee_token"])
             protocol = int(econ["protocol_cost_token"])
             tip = int(econ["builder_tip_token"])
             buffer = int(econ["execution_buffer_token"])
@@ -287,6 +336,18 @@ class ArbExecutor:
             native_price = float(econ["native_price_usd"])
         except (KeyError, TypeError, ValueError):
             return False, "canonical economics evidence unavailable for the final re-check"
+
+        # DSS-WO-ENG-018-R3 §R3-B: the loan fee comes from the FRESH requote
+        # of the actual borrow at the current state — never from the stale
+        # metadata amount (``flashloan_fee_token``), because the contract
+        # recomputes the borrow at execution state. Without fresh requote
+        # evidence the repayment fee is unestablishable → refuse.
+        if loan_fee_override is None:
+            return False, (
+                "actual borrow repayment fee not established by requote "
+                "(R3-B) — the stale metadata loan fee is never reused"
+            )
+        loan = max(0, int(loan_fee_override))
 
         # R1 §R1-F: never submit at a higher EXPECTED effective price than
         # the approval basis. With no carried envelope, resolve the current
@@ -529,6 +590,40 @@ class ArbExecutor:
                 "raw metadata (R2 §R2-C)", len(opp.pools or []),
             )
             return [None] * 4 if for_batch else None
+
+        # ── R3-E: validated-context reconciliation — construction can never
+        # extend an older validation's lifetime. The validator simulated the
+        # candidate at ``validation_block`` with ``validUntilBlock =
+        # validation_block + 1``; the built transaction carries exactly that
+        # window, and when the chain head has moved beyond it the validated
+        # context no longer describes the execution state — fail closed and
+        # retain the candidate for revalidation (the pipeline re-validates
+        # every cycle; the candidate stays visible in research/shadow).
+        validation_block = meta.get("validation_block")
+        if validation_block is None:
+            log.debug(
+                "Skipping: no validated context (validation_block absent) — "
+                "construction cannot establish a validUntil window (R3-E)"
+            )
+            return [None] * 4 if for_batch else None
+        try:
+            validation_block = int(validation_block)
+            valid_until = validation_block + 1
+            head_block = int(self.w3.eth.block_number)
+        except (TypeError, ValueError):
+            log.debug(
+                "Skipping: validated context or chain head unresolvable — "
+                "failing closed (R3-E)"
+            )
+            return [None] * 4 if for_batch else None
+        if head_block > valid_until:
+            log.debug(
+                "Skipping: validated context expired (head %d beyond the "
+                "validated window %d) — revalidation required, no silent "
+                "lifetime extension (R3-E)", head_block, valid_until,
+            )
+            return [None] * 4 if for_batch else None
+
         from_mempool  = meta.get("is_mempool", False)
         trigger_tx    = meta.get("trigger_tx", "")
         hop_count     = meta.get("hop_count", len(opp.pools))
@@ -857,7 +952,49 @@ class ArbExecutor:
             fee_envelope=approved_envelope,
             fee_budget_wei=fee_budget_wei,
             l1_data_fee_wei=l1_reserved_wei,
+            valid_until_block=valid_until,
         )
+
+        # ── Step 5c (R3-B): tie the repayment economics to the ACTUAL borrow.
+        # The final transaction carries amountIn = 0: the contract recomputes
+        # the optimal borrow at execution state, so a state change CAN produce
+        # a different borrow and repayment fee than the validated quote
+        # described. Before signing, requote the candidate at the CURRENT
+        # state (the same amountIn = 0 policy) and recompute the Balancer
+        # repayment fee over the FRESH borrow with the R2 mulUp ceiling — the
+        # final pre-sign re-check consumes that fresh fee, never the stale
+        # metadata amount. If the actual borrow or its fee cannot be
+        # established reliably, economics stay unresolved and execution is
+        # refused; if the requoted profit no longer reaches the validated
+        # floor, the state has moved — refuse.
+        requote = self._requote_actual_borrow(opp, token_in, fees_pip, lender.mode, meta)
+        if requote is None:
+            log.debug(
+                "Skipping: actual borrow / repayment fee cannot be established "
+                "reliably (requote failed) — economics unresolved, refusing "
+                "to sign (R3-B)"
+            )
+            return [None] * 4 if for_batch else None
+        requote_amount, requote_profit, loan_fee_wei = requote
+        if requote_profit < int(arb_data["minProfit"]):
+            log.debug(
+                "Skipping: requoted profit %d below the validated floor %d at "
+                "current state — execution-relevant state changed (R3-B)",
+                requote_profit, int(arb_data["minProfit"]),
+            )
+            return [None] * 4 if for_batch else None
+        # Preserve the validated amount/mode evidence AND the fresh requote
+        # evidence together — the requote record makes the actual-borrow basis
+        # visible in research/shadow and audit trails.
+        meta["execution_requote"] = {
+            "policy": "amountIn=0 requote at current state (R3-B)",
+            "validated_amount_in_raw": meta.get("quote_amount_in_raw"),
+            "validated_mode": meta.get("validated_lender_mode"),
+            "amount_in_raw": requote_amount,
+            "profit_wei": requote_profit,
+            "loan_fee_wei": loan_fee_wei,
+            "mode": int(lender.mode),
+        }
 
         # ── Step 5b (R1 §R1-D/§R1-F): FINAL economics re-check on the EXACT
         # transaction about to be signed. Gas evidence: the Flashbots
@@ -878,6 +1015,7 @@ class ArbExecutor:
             gas_units_for_cost=gas_units_for_cost,
             calldata=built_calldata,
             approved_envelope=approved_envelope,
+            loan_fee_override=loan_fee_wei,
         )
         if not ok:
             log.debug(f"Skipping: final economics re-check failed | {reason}")

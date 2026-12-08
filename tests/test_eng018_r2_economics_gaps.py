@@ -219,6 +219,9 @@ def _ordinary_opp(*, validated_mode=1, validated_amount=2_500_000,
             "validated_lender": "pool_flash_swap" if validated_mode == 1 else "balancer",
             "quote_amount_in_raw": validated_amount,
             "quote_amount_in_mode": validated_mode if quote_mode is None else quote_mode,
+            "validation_block": 100,
+            # mode-0 repayment economics: the validated fee WAD evidence
+            "balancer_flash_loan_fee_wad": 5_000_000_000_000_000,
             "fees_pip": [3000, 3000],
             "gas_price_wei": 102_000_000_000,
             "gas_fee_envelope": dict(ENVELOPE),
@@ -253,6 +256,11 @@ class _OrdinaryHarness:
         self.verify_mode = patch("executor.executor.verify_lender_mode",
                                  return_value=True).start()
         self.executor = ArbExecutor(MagicMock(), chain_id=ETHEREUM)
+        # R3 harness evidence (R3-B/R3-E): a resolvable head inside the
+        # validated window, and the pre-sign requote the executor performs.
+        self.executor.w3.eth.block_number = 100
+        self.executor._arb_exec.functions.yieldOut.return_value.call.return_value = (
+            (2_500_000, 10**24, [], [], [], "", 1), 10**24)
         self.executor.use_flashbots = False
 
     def disarm(self):
@@ -429,6 +437,7 @@ def _oracle_with_cache(entries: dict) -> PriceOracle:
     o._cache = dict(entries)
     o._wrapped_native = WETH
     o._pending_addrs = set()   # get_price() schedules refreshes here
+    o.refresh_price_sync = lambda a: False   # offline tests: no network refresh
     return o
 
 

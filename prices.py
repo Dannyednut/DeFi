@@ -60,6 +60,12 @@ _MIN_CALL_GAP_CG = 2.1  # CoinGecko: 30 calls/min
 _MIN_CALL_GAP_BINANCE = 0.1  # Binance: generous limits
 _BACKOFF_CAP = 60.0
 
+# DSS-WO-ENG-018-R3 §R3-D: production refresh cadence for execution-economics
+# assets. Strictly inside the 60s freshness horizon (_CACHE_TTL) enforced by
+# tvl.token_price_evidence, so the background loop can maintain the required
+# observation age during normal operation.
+_REFRESH_INTERVAL_SECONDS = 45.0
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # PRICE DATA STRUCTURES
@@ -219,9 +225,20 @@ class PriceOracle:
     def start_background_refresh(
         self,
         graph,
-        interval_seconds: float = 300.0,
+        interval_seconds: "float | None" = None,
     ) -> asyncio.Task:
-        """Launch background price refresh task."""
+        """Launch background price refresh task.
+
+        DSS-WO-ENG-018-R3 §R3-D: the default cadence is
+        ``_REFRESH_INTERVAL_SECONDS`` (45s) — strictly INSIDE the 60s
+        freshness horizon the execution-economics boundary
+        (tvl.token_price_evidence) enforces, so a token observed by this
+        loop can genuinely stay within the permitted observation age during
+        normal operation. The previous 300s default left prices up to 5×
+        older than the horizon the economics accept.
+        """
+        if interval_seconds is None:
+            interval_seconds = _REFRESH_INTERVAL_SECONDS
         async def _loop():
             first = True
             while True:
@@ -265,6 +282,39 @@ class PriceOracle:
         batch = list(self._pending_addrs)
         self._pending_addrs.clear()
         await self.refresh_all(batch)
+
+    def refresh_price_sync(self, addr: str) -> bool:
+        """Blocking refresh of ONE asset through the EXISTING sync fetchers.
+
+        DSS-WO-ENG-018-R3 §R3-D: the execution-economics boundary calls this
+        when an asset's cached evidence is stale/missing, so an execution
+        decision can be made on a genuinely fresh observation instead of
+        stale evidence or an assumed price. Uses the same Binance-symbol
+        mapping the async loop uses (``_get_binance_symbols``) with the same
+        urllib pattern as ``_fetch_native_price_sync``. Returns True only
+        when a real market observation with a source name and timestamp was
+        recorded — an asset without a provenanced sync source returns False
+        and stays unresolved (never assigned an assumed price).
+        """
+        addr = str(addr).lower()
+        symbol = self._get_binance_symbols().get(addr)
+        if not symbol:
+            return False  # no provenanced sync source for this asset
+        try:
+            import urllib.request, json
+            url = f"{_BASE_URL_BINANCE}/ticker/price?symbol={symbol.upper()}"
+            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read())
+                price = float(data["price"])
+                if price <= 0:
+                    return False
+                now = time.time()
+                self._update_price(addr, price, "binance", now)
+                return True
+        except Exception as e:
+            log.debug(f"sync refresh failed for {addr}: {e}")
+            return False
     
     # ══════════════════════════════════════════════════════════════════════════════
     # COINGECKO SOURCE

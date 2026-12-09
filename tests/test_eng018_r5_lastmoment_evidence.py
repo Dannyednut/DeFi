@@ -157,21 +157,30 @@ class TestLastMomentEvidenceValidity(unittest.TestCase, _ExecutorHarness):
 # R5-B — refresh scheduling after an overrun
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _drive_scheduler(durations, interval=45.0, steps=24):
+def _drive_scheduler(durations, interval=45.0, steps=24, wake_delays=None):
     """Drive the real refresh loop on a fake monotonic clock.
 
-    Returns (refresh START times on the fake clock, scheduler sleep
+    ``wake_delays`` (R6): one entry per POSITIVE sleep request — the fake
+    clock advances by (requested + delay) for that sleep, simulating an
+    event loop that resumes late from ``asyncio.sleep``. Delays are
+    consumed in request order across ALL positive sleeps (the scheduler's
+    grid sleep and the R6 actual-start hold); ``asyncio.sleep(0)`` yields
+    from the native fetch consume nothing. With ``None`` the clock advances
+    by exactly the requested amount (R5 behaviour).
+
+    Returns (refresh START times on the fake clock, requested sleep
     durations > 0). Zero-duration sleep entries are the native fetch's
-    ``asyncio.sleep(0)`` yields and are excluded from the scheduler sleep
-    list."""
+    ``asyncio.sleep(0)`` yields and are excluded from the sleep list."""
     clock = {"t": 0.0}
     sleeps, starts = [], []
     real_sleep = asyncio.sleep
     state = {"i": 0}
+    delay_iter = iter(wake_delays or [])
 
     async def fake_sleep(d):
-        sleeps.append(round(d, 6))
-        clock["t"] += d
+        delay = next(delay_iter, 0.0) if d > 0 else 0.0
+        sleeps.append(round(d, 6))                     # REQUESTED duration
+        clock["t"] += d + delay                        # actual wake-up
         await real_sleep(0)
 
     o = prices.PriceOracle.__new__(prices.PriceOracle)
@@ -253,6 +262,110 @@ class TestSchedulerOverrunCorrection(unittest.TestCase):
         o.refresh_price_sync = lambda a: False         # on-demand refresh fails
         with patch("tvl._oracle", o), patch("tvl.time.time", return_value=now):
             self.assertIsNone(tvl.token_price_evidence(WETH))
+        o._cache[WETH] = (3000.0, now - 59.0,
+                          {"binance": (3000.0, now - 59.0)})
+        with patch("tvl._oracle", o), patch("tvl.time.time", return_value=now):
+            ev = tvl.token_price_evidence(WETH)
+        self.assertIsNotNone(ev)
+        self.assertLess(ev["age_seconds"], 60.0)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# R6-A — minimum refresh start spacing under scheduler (wake-up) delay
+# ══════════════════════════════════════════════════════════════════════════════
+
+class TestVariableWakeupSpacing(unittest.TestCase):
+    """R6 regressions on the REAL ``start_background_refresh`` loop: the
+    fake clock injects event-loop wake-up delays after each positive sleep
+    request, so every start time below is the ACTUAL clock at which the
+    refresh began."""
+
+    def test_1_work_order_scenario_late_wake_held_to_actual_start_floor(self):
+        """Refresh 1 starts at 0 and takes 10s; the 35s wait resumes late
+        at 45.5; refresh 2 (instant) starts at 45.5. The next nominal
+        deadline is 90 but the loop resumes at 90.1 — the refresh must NOT
+        start there (44.6s after the previous start): the actual-start
+        floor holds it until at least 90.5."""
+        starts, sleeps = _drive_scheduler(
+            [10.0, 0.0, 0.0, 0.0, 0.0],
+            wake_delays=[0.5, 0.1, 0.0, 0.2, 0.3, 0.15], steps=30)
+        self.assertEqual(starts[0], 0.0)
+        self.assertEqual(starts[1], 45.5)              # late wake, floor already met
+        self.assertEqual(sleeps[1], 44.5)              # requested wait to nominal 90
+        self.assertNotEqual(starts[2], 90.1)           # never 44.6s after 45.5
+        self.assertGreaterEqual(starts[2], 90.5)       # held to the actual-start floor
+        self.assertEqual(starts[2], 90.5)              # (guard delay 0 → exactly 90.5)
+        diffs = [round(b - a, 6) for a, b in zip(starts, starts[1:])]
+        for d in diffs:
+            self.assertGreaterEqual(d, 45.0)
+
+    def test_2_50s_overrun_still_skips_missed_slot(self):
+        """A 50-second refresh overruns the 45s slot: the missed slot is
+        skipped (no catch-up at 50s); the next start is the slot at 90s."""
+        starts, sleeps = _drive_scheduler([50.0, 0.0, 0.0, 0.0], steps=30)
+        self.assertEqual(starts[0], 0.0)
+        self.assertEqual(starts[1], 90.0)              # slot 45 skipped
+        self.assertNotEqual(starts[1], 50.0)           # no immediate catch-up
+        self.assertEqual(sleeps[0], 40.0)              # 90 − 50, never 0
+        diffs = [round(b - a, 6) for a, b in zip(starts, starts[1:])]
+        self.assertGreaterEqual(diffs[0], 45.0)
+
+    def test_3_multi_slot_overrun_skips_all_missed_slots(self):
+        """A 100-second refresh overruns BOTH the 45s and 90s slots: both
+        are skipped; the next start is the slot at 135s — one refresh, no
+        back-to-back catch-up pair for the two missed slots."""
+        starts, sleeps = _drive_scheduler([100.0, 0.0, 0.0, 0.0], steps=30)
+        self.assertEqual(starts[0], 0.0)
+        self.assertEqual(starts[1], 135.0)             # slots 45 AND 90 skipped
+        self.assertEqual(sleeps[0], 35.0)              # 135 − 100 (never 0)
+        diffs = [round(b - a, 6) for a, b in zip(starts, starts[1:])]
+        self.assertGreaterEqual(diffs[0], 45.0)
+        self.assertEqual(diffs[1:3], [45.0, 45.0])
+
+    def test_4_mixed_durations_and_variable_wakeups_never_shrink_spacing(self):
+        """Fast, overrunning and instant cycles with varying wake-up
+        delays — successive ACTUAL start times never drop below the
+        configured interval, and no slot fires early."""
+        starts, _ = _drive_scheduler(
+            [10.0, 50.0, 0.0, 10.0, 0.0, 0.0],
+            wake_delays=[0.5, 0.1, 0.3, 0.2, 0.0, 0.4, 0.05, 0.6], steps=40)
+        self.assertGreaterEqual(len(starts), 6)
+        diffs = [round(b - a, 6) for a, b in zip(starts, starts[1:])]
+        for d in diffs:
+            self.assertGreaterEqual(d, 45.0)
+        # exact invariants from the deterministic trace
+        self.assertEqual(diffs[0], 45.5)               # 0 → 45.5 (0.5s late wake)
+        self.assertEqual(diffs[1], 89.6)               # 45.5 → 135.1 (50s overrun skips slot 90)
+        self.assertEqual(diffs[2], 45.2)               # 135.1 → 180.3 (0.3s late wake)
+        self.assertEqual(diffs[3], 45.0)               # 180.3 → 225.3 (held 0.1s by the floor)
+
+    def test_5_no_catchup_bursts_no_overlap(self):
+        """Exactly one refresh per recorded start, starts strictly
+        increasing (sequential loop — a refresh always completes before
+        the next begins), and no back-to-back starts closer than the
+        cadence even under late wakes."""
+        for durations, delays in (
+                ([10.0, 50.0, 0.0, 0.0], [0.5, 0.1, 0.3, 0.2, 0.4]),
+                ([100.0, 0.0, 10.0, 0.0], [0.9, 0.05, 0.7, 0.1])):
+            starts, _ = _drive_scheduler(durations, wake_delays=delays, steps=40)
+            self.assertGreaterEqual(len(starts), 4)
+            diffs = [round(b - a, 6) for a, b in zip(starts, starts[1:])]
+            for d in diffs:
+                self.assertGreaterEqual(d, 45.0)       # no burst
+            self.assertTrue(all(b > a for a, b in zip(starts, starts[1:])))  # no overlap
+
+    def test_6_horizon_unchanged_and_stale_stays_unresolved_on_refresh_failure(self):
+        self.assertEqual(tvl._PRICE_EVIDENCE_MAX_AGE_SECONDS, 60.0)
+        self.assertEqual(prices._REFRESH_INTERVAL_SECONDS, 45.0)
+        now = 10 ** 9
+        o = prices.PriceOracle.__new__(prices.PriceOracle)
+        o._cache = {WETH: (3000.0, now - 61.0,
+                           {"binance": (3000.0, now - 61.0)})}
+        o._wrapped_native = WETH
+        o._pending_addrs = set()
+        o.refresh_price_sync = lambda a: False         # on-demand refresh fails
+        with patch("tvl._oracle", o), patch("tvl.time.time", return_value=now):
+            self.assertIsNone(tvl.token_price_evidence(WETH))   # stays unresolved
         o._cache[WETH] = (3000.0, now - 59.0,
                           {"binance": (3000.0, now - 59.0)})
         with patch("tvl._oracle", o), patch("tvl.time.time", return_value=now):

@@ -234,22 +234,34 @@ class PriceOracle:
         freshness horizon the execution-economics boundary
         (tvl.token_price_evidence) enforces.
 
-        ACTUAL scheduling semantics (R5-B, stated honestly): refreshes are
-        scheduled against a FIXED DEADLINE GRID — slot k starts at
-        (first_start + k·interval). After a cycle completes, missed slots
-        are SKIPPED (never executed as immediate catch-up refreshes) and
-        the next cycle starts at the FIRST scheduled slot strictly AFTER
-        the refresh completed. Consequently:
+        ACTUAL scheduling semantics (R5-B + R6-A, stated honestly): refreshes
+        are scheduled against a FIXED DEADLINE GRID — slot k starts at
+        (first_start + k·interval). After a cycle completes, slots the
+        overrun already passed are SKIPPED (never executed as immediate
+        catch-up refreshes) and the next cycle targets the FIRST scheduled
+        slot strictly AFTER the refresh completed. Additionally (R6-A) the
+        loop re-derives the earliest permitted start from the ACTUAL
+        previous refresh start immediately before starting each refresh:
+        the event loop can resume late from ``asyncio.sleep`` (wake-up
+        delay), and a wake that arrives before (previous_actual_start +
+        interval) is HELD until that floor instead of shortening the
+        spacing. Consequently:
 
+        * successive ACTUAL refresh START times are never less than
+          ``interval_seconds`` apart — enforced from real start times, not
+          nominal deadlines, so variable wake-up delays cannot shrink the
+          spacing;
         * a refresh slower than the interval does NOT trigger an immediate
-          catch-up cycle, and successive refresh STARTS are never less
-          than ``interval_seconds`` apart — a slow or rate-limit-backed-off
-          refresh DELAYS the whole grid rather than bursting API calls;
+          catch-up cycle — a slow or rate-limit-backed-off refresh DELAYS
+          the whole grid rather than bursting API calls;
+        * a grid slot whose wake-up arrives slightly late but before the
+          actual-start floor is HELD and fires late (at the floor) rather
+          than being skipped; only genuine overruns skip slots;
         * refreshes are strictly sequential (one loop, no overlap);
-        * a refresh slower than the interval pushes all later slots out —
-          the interval between refresh STARTS can therefore be LONGER than
-          the configured cadence, and an observation's age can exceed the
-          horizon under overrun.
+        * slots can fire LATER than nominal (held by the floor, or pushed
+          out by overrun), so the interval between refresh STARTS can be
+          LONGER than the configured cadence and an observation's age can
+          exceed the horizon under overrun or sustained wake-up delays.
 
         HONEST LIMITATION — the scheduler does NOT guarantee observations
         stay younger than the horizon. The freshness GUARANTEE deliberately
@@ -266,9 +278,30 @@ class PriceOracle:
         async def _loop():
             # R5-B: deadline-grid cadence. ``deadline`` is the NEXT
             # scheduled slot; overruns skip missed slots instead of
-            # catching up immediately.
+            # catching up immediately. R6-A: ``last_start`` is the ACTUAL
+            # monotonic time the previous refresh started — the minimum
+            # start-to-start interval is derived from it, not from nominal
+            # deadlines alone.
             deadline = time.monotonic() + interval_seconds
+            last_start = None
             while True:
+                # R6-A: enforce the minimum spacing from the previous
+                # ACTUAL refresh start. The sleep below targets the nominal
+                # grid slot, but the event loop can resume LATE from it
+                # (wake-up delay); the deadline skip above runs BEFORE the
+                # sleep, so a late wake would otherwise start the next
+                # refresh unconditionally — potentially less than
+                # ``interval_seconds`` after the previous actual start.
+                # Re-derive the earliest permitted start from the real
+                # clock immediately before starting: a wake that arrives
+                # before the floor is HELD until the floor (the slot fires
+                # late, never early, never as a catch-up burst).
+                if last_start is not None:
+                    earliest = last_start + interval_seconds
+                    now = time.monotonic()
+                    if now < earliest:
+                        await asyncio.sleep(earliest - now)
+                last_start = time.monotonic()  # ACTUAL start of this refresh
                 try:
                     tokens = list(graph.tokens)
                     if tokens:
@@ -281,9 +314,8 @@ class PriceOracle:
 
                 now = time.monotonic()
                 # R5-B: skip every slot the overrun already passed — the
-                # next refresh starts at the first FUTURE slot, so the
-                # start-to-start interval never drops below the configured
-                # cadence and no catch-up burst is emitted.
+                # next refresh targets the first FUTURE slot, so no
+                # catch-up burst is emitted.
                 while deadline <= now:
                     deadline += interval_seconds
                 await asyncio.sleep(deadline - now)

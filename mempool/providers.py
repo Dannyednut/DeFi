@@ -18,29 +18,33 @@ Provider decision table (sources recorded in the delivery report):
 │ 1/11155111/137     │                             │ documented: ETH mainnet, ETH Sepolia, Matic  │
 │ alchemy, other     │ newPendingTransactions      │ filtered support NOT established → standard  │
 │  chains            │                             │                                              │
-│ drpc               │ drpc_pendingTransactions    │ full transaction objects, NO speculative     │
-│                    │                             │ filter object (filter support not verifiable │
-│                    │                             │ from the accessible docs — the watcher's     │
-│                    │                             │ existing local target/stalked filtering      │
-│                    │                             │ narrows the stream)                          │
+│ drpc (diagnostics  │ newPendingTransactions      │ DSS-WO-ENG-019 §A: every non-Alchemy         │
+│ only — provider    │                             │ endpoint uses the STANDARD hash-notification │
+│ identification     │                             │ method; no dRPC-specific subscription exists │
+│ never selects a    │                             │ (each notification carries a hash that is    │
+│ method)            │                             │ retrieved via eth_getTransactionByHash and   │
+│                    │                             │ narrowed by the watcher's existing local     │
+│                    │                             │ target/stalked filtering and queue           │
+│                    │                             │ accounting)                                  │
 │ unknown            │ newPendingTransactions      │ deliberately selected standard method; NO    │
 │                    │                             │ provider-specific method sent speculatively  │
-│ explicit override  │ MEMPOOL_PENDING_SUBSCRIPTION│ used verbatim for that endpoint              │
+│ explicit override  │ MEMPOOL_PENDING_SUBSCRIPTION│ used verbatim for that endpoint; only the    │
+│                    │                             │ two permitted methods are accepted — an      │
+│                    │                             │ obsolete or unknown value fails closed       │
 └────────────────────┴─────────────────────────────┴──────────────────────────────────────────────┘
 
-Rationale for the dRPC full-object method over its hash variant: with
-``newPendingTransactions`` every pending hash would need a ~20 CU
-``eth_getTransactionByHash`` fetch BEFORE local filtering, exceeding the
-~5 fetches/s CU budget on mainnet traffic; ``drpc_pendingTransactions``
-delivers full objects so local filtering needs no fetch at all. This is a
-deliberate, recorded selection — not a silent broadening: the watcher's
-existing target/stalked local filtering, bounded in-flight work, bounded
-queue and all loss counters remain exactly as before.
+DSS-WO-ENG-019 §A: only two pending-subscription methods are permitted —
+``newPendingTransactions`` and ``alchemy_pendingTransactions``. The former
+``drpc_pendingTransactions`` method was removed with its selection branch:
+dRPC is still identified for diagnostics/status, but provider identification
+no longer selects a dRPC-specific subscription, and the standard
+hash-notification path (hash → ``eth_getTransactionByHash`` → local
+filtering → queue) is the one exercised by the watcher regression.
 
 DO NOT claim live provider acceptance from documentation or mocked tests:
-whether dRPC accepts the subscription (and what it actually streams) is only
-provable from a live session — the JSON-RPC handshake validation in the
-watcher surfaces any rejection loudly instead of guessing.
+whether an endpoint accepts the selected subscription (and what it actually
+streams) is only provable from a live session — the JSON-RPC handshake
+validation in the watcher surfaces any rejection loudly instead of guessing.
 """
 from __future__ import annotations
 
@@ -86,12 +90,13 @@ ALCHEMY_FILTER_FIXED_AT_SUBSCRIBE = True
 
 STANDARD_PENDING_SUBSCRIPTION = "newPendingTransactions"
 ALCHEMY_PENDING_SUBSCRIPTION = "alchemy_pendingTransactions"
-DRPC_PENDING_SUBSCRIPTION = "drpc_pendingTransactions"
 
+# DSS-WO-ENG-019 §A: exactly these two methods are permitted. The former
+# ``drpc_pendingTransactions`` is obsolete — an explicit override carrying it
+# (or any other unknown value) fails closed.
 VALID_SUBSCRIPTION_METHODS = frozenset({
     STANDARD_PENDING_SUBSCRIPTION,
     ALCHEMY_PENDING_SUBSCRIPTION,
-    DRPC_PENDING_SUBSCRIPTION,
 })
 
 
@@ -138,8 +143,9 @@ def subscription_for(
     provider = provider_for_url(url)
     if prefer_filtered and provider == "alchemy" and int(chain_id) in ALCHEMY_FILTERED_PENDING_CHAINS:
         return ALCHEMY_PENDING_SUBSCRIPTION
-    if prefer_filtered and provider == "drpc":
-        return DRPC_PENDING_SUBSCRIPTION
+    # DSS-WO-ENG-019 §A: every non-Alchemy endpoint — including dRPC — uses
+    # the standard method; provider identification never selects a
+    # dRPC-specific subscription.
     return STANDARD_PENDING_SUBSCRIPTION
 
 
@@ -157,12 +163,13 @@ def build_subscription_params(
     filtered pending subscription ``{"toAddress": [...], "hashesOnly": false}``
     capped at the documented 1000-address limit (truncation is reported by the
     caller's counters, never applied silently). No filter object is attached
-    for methods whose filter support is not established (dRPC) or that have no
+    for methods whose filter support is not established or that have no
     filter parameter at all (the standard subscription); the watcher's local
-    target/stalked filtering remains the narrowing mechanism there. Full
-    transaction objects are requested only where a narrow server-side filter
-    is established, avoiding an ``eth_getTransactionByHash`` round-trip per
-    notification."""
+    target/stalked filtering remains the narrowing mechanism there, and each
+    standard-method hash notification is retrieved via
+    ``eth_getTransactionByHash``. Full transaction objects are requested only
+    where a narrow server-side filter is established, avoiding that
+    round-trip per notification."""
     subscription = subscription_for(
         chain_id, url, prefer_filtered=prefer_filtered, override=override
     )

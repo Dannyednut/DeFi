@@ -506,23 +506,27 @@ def test_filter_truncation_at_documented_limit_is_recorded():
 def test_provider_decision_table():
     # MI-106-R1: the method follows the EFFECTIVE endpoint's provider, not the
     # chain id alone. The repository's default Ethereum endpoint is dRPC.
+    # DSS-WO-ENG-019 §A: dRPC identification remains available for
+    # diagnostics/status, but provider identification never selects a
+    # dRPC-specific subscription — every non-Alchemy endpoint uses the
+    # STANDARD hash-notification method.
     import config as cfg
     from mempool.providers import (
         provider_for_url, subscription_for, build_subscription_params,
-        ALCHEMY_PENDING_SUBSCRIPTION, DRPC_PENDING_SUBSCRIPTION,
-        STANDARD_PENDING_SUBSCRIPTION,
+        ALCHEMY_PENDING_SUBSCRIPTION, STANDARD_PENDING_SUBSCRIPTION,
     )
 
     assert cfg.get_ws_url(1) == "wss://ethereum.drpc.org"
     assert provider_for_url(cfg.RPC_WS) == "drpc"
 
-    # dRPC default Ethereum endpoint: never a provider-specific Alchemy method
+    # dRPC default Ethereum endpoint: STANDARD method, no filter object, and
+    # never a provider-specific Alchemy method
     method, params, decision = build_subscription_params(
         1, {ROUTER}, url=cfg.RPC_WS)
-    assert method == DRPC_PENDING_SUBSCRIPTION
+    assert method == STANDARD_PENDING_SUBSCRIPTION
     assert method != ALCHEMY_PENDING_SUBSCRIPTION
-    assert params == [DRPC_PENDING_SUBSCRIPTION]     # NO speculative filter object
-    assert decision["provider"] == "drpc"
+    assert params == [STANDARD_PENDING_SUBSCRIPTION]  # NO speculative filter object
+    assert decision["provider"] == "drpc"             # diagnostics only
     assert decision["filter_attached"] is False
 
     # Alchemy endpoint on a documented chain: filtered subscription + filter
@@ -580,27 +584,49 @@ def test_explicit_endpoint_override_selects_the_method():
         __import__("mempool.watcher", fromlist=["MempoolWatcher"]).MempoolWatcher(
             "wss://ethereum.drpc.org", MagicMock(), {ROUTER}, chain_id=1,
             pending_subscription="bogus_pendingTransactions")
+    # DSS-WO-ENG-019 §A: the obsolete dRPC method is no longer permitted — an
+    # override carrying it fails closed exactly like an unknown value
+    with pytest.raises(ValueError):
+        build_subscription_params(1, {ROUTER}, url="wss://ethereum.drpc.org",
+                                  override="drpc_pendingTransactions")
+    with pytest.raises(ValueError):
+        __import__("mempool.watcher", fromlist=["MempoolWatcher"]).MempoolWatcher(
+            "wss://ethereum.drpc.org", MagicMock(), {ROUTER}, chain_id=1,
+            pending_subscription="drpc_pendingTransactions")
+    # exactly the two permitted methods exist
     assert VALID_SUBSCRIPTION_METHODS == {
         "newPendingTransactions", "alchemy_pendingTransactions",
-        "drpc_pendingTransactions",
     }
+    from mempool import providers as _prov
+    assert not hasattr(_prov, "DRPC_PENDING_SUBSCRIPTION")
 
 
-def test_drpc_endpoint_watcher_never_sends_alchemy_method():
-    # full offline handshake against a dRPC-style endpoint: the subscribe
-    # frame carries drpc_pendingTransactions with no filter object, and a full
-    # transaction-object notification is accepted and queued without a fetch
+def test_drpc_endpoint_watcher_uses_standard_hash_notification_path():
+    # DSS-WO-ENG-019 §A regression: full offline handshake against a dRPC-style
+    # endpoint — the subscribe frame carries the STANDARD method (never a
+    # dRPC- or Alchemy-specific one) with no filter object, and the stream runs
+    # the standard hash-notification path: a hash-only notification is accepted,
+    # retrieved via eth_getTransactionByHash (dRPC must NOT be assumed to return
+    # full transaction objects through the standard method), and handed to the
+    # normal local filtering / queue accounting.
     w = make_watcher(rpc_ws_url="wss://ethereum.drpc.org")
-    ws, caught = drive(w, [ack(), notification(tx_dict()),
+    tx_return(w)                                      # hash → retrieval by hash
+    ws, caught = drive(w, [ack(), notification(HASH),
                            websockets.ConnectionClosed(None, None)])
     assert caught is None
     assert w._ws_state == WS_SUBSCRIBED
-    assert ws.sent[0]["params"][0] == "drpc_pendingTransactions"
+    assert ws.sent[0]["params"][0] == "newPendingTransactions"
     assert len(ws.sent[0]["params"]) == 1            # no filter object
     assert "alchemy" not in ws.sent[0]["params"][0]
-    assert w.stats["subscription_provider"] == "drpc"
-    assert w.stats["fetches_attempted"] == 0         # full-object notification
+    assert w.stats["subscription_provider"] == "drpc"  # diagnostics only
+    # standard hash path: the notification carried a hash, so the transaction
+    # was fetched by hash (not assumed to arrive in the notification), passed
+    # the existing local target filter (tx_dict() targets ROUTER) and queued
+    assert w.stats["fetches_attempted"] == 1
+    assert w.stats["fetches_succeeded"] == 1
     assert w.stats["transactions_queued"] == 1
+    tx = w._queue.get_nowait()
+    assert tx["hash"].lower() == HASH
 
 
 def test_status_snapshot_distinguishes_stages():

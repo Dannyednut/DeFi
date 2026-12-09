@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from log import get_logger
-from logger import Opportunity, OppLogger, OppType
+from logger import Opportunity, OppLogger, OppType, ValidationStage
 from executor.executor import ExecutionResult
 
 log = get_logger("tracker")
@@ -170,9 +170,17 @@ class OpportunityTracker:
                     self._active[fp] = active
     
                     opp_type_str = opp.opp_type.value if hasattr(opp.opp_type, "value") else str(opp.opp_type)
+                    # DSS-WO-ENG-019 §B: distinguish an UNQUOTED profit (no
+                    # trustworthy quote/economics exists — the zero is the
+                    # dataclass default, not a calculated value) from an
+                    # actual calculated zero, and surface the discovery
+                    # context (spread + validation stage).
+                    profit_disp, stage_str = _profit_display(opp)
+                    spread_part = _spread_part(opp)
                     log.research(
                         f"OPENED [{opp_type_str}] fp={fp} "
-                        f"profit=${opp.net_profit_usd:.4f} "
+                        f"profit={profit_disp}"
+                        f"{spread_part} status={stage_str} "
                         f"hops={len(opp.pools)} dexes={opp.dexes} "
                         f"block={block_number}"
                     )
@@ -286,10 +294,13 @@ class OpportunityTracker:
                     metadata["outcome"] = "EXPIRED"
     
                 outcome_label = "FILLED" if is_filled else "EXPIRED"
+                # DSS-WO-ENG-019 §B: same unquoted/calculated distinction on
+                # the lifecycle peak display (the peak of an unquoted
+                # candidate is the default zero, not a calculated value).
                 log.info(
                     f"CLOSED [{opp_type_str}] fp={fp} outcome={outcome_label} "
                     f"lived={duration_blocks}blk/{duration_seconds:.1f}s "
-                    f"peak=${active.peak_profit_usd:.4f}"
+                    f"peak={_profit_display(active.opp)[0]}"
                 )
     
                 evt = LifecycleEvent(
@@ -479,6 +490,49 @@ class _LifetimeStats:
 # ═══════════════════════════════════════════════════════════════════════════════
 # FINGERPRINTING
 # ═══════════════════════════════════════════════════════════════════════════════
+
+def _profit_display(opp: Opportunity) -> tuple[str, str]:
+    """Return (profit display, validation status) for a tracker log line.
+
+    DSS-WO-ENG-019 §B: ``net_profit_usd`` defaults to zero on the
+    Opportunity dataclass, and discovery-only candidates (e.g.
+    CrossProtocolDetector spread observations) carry no exact
+    trade-size/USD-profit quote at discovery — so formatting their zero as
+    ``$0.0000`` claims a calculated profit that was never calculated. The
+    canonicalized candidate metadata records the validation stage
+    (``validation_status``, default ``discovered``): a candidate still at
+    DISCOVERED has NO trustworthy quote/economics and is logged as
+    ``profit=unquoted``; any later stage (quote validation, shadow /
+    execution / adversarial simulation, execution-ready) — or a rejected
+    one — has been through actual economics, so the numeric USD value is
+    retained, including a genuine calculated ``$0.0000``. Candidates that
+    skip canonicalization fall back to the explicit economics flags in
+    metadata. No USD profit is ever derived from the spread alone. The
+    distinction is display-only: lifecycle records keep the numeric
+    ``net_profit_usd`` fields (existing schema, data compatibility)."""
+    meta = opp.metadata or {}
+    stage = meta.get("validation_status")
+    if stage is None:
+        quoted = bool(meta.get("execution_simulated") or meta.get("execution_ready"))
+        stage_str = str(stage) if stage else "unknown"
+    else:
+        stage_str = str(stage)
+        quoted = stage_str != ValidationStage.DISCOVERED.value
+    return (f"${opp.net_profit_usd:.4f}" if quoted else "unquoted"), stage_str
+
+
+def _spread_part(opp: Opportunity) -> str:
+    """`` spread=X.XXX%`` fragment when the candidate carries a spread in
+    metadata (e.g. CrossProtocolDetector's ``spread_pct``) — discovery
+    context only, never a USD-profit derivation."""
+    spread = (opp.metadata or {}).get("spread_pct")
+    if spread is None:
+        return ""
+    try:
+        return f" spread={float(spread):.3f}%"
+    except (TypeError, ValueError):
+        return ""
+
 
 def _fingerprint(opp: Opportunity) -> str:
     """

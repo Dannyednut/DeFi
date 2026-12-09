@@ -12,6 +12,10 @@ from typing import Any
 
 from config import ARB_EXEC_ABI, get_chain
 from executor.signer import recorded_agent_address
+# DSS-WO-ENG-018 WS-B: module-level import so the lender-mode preference uses
+# the SAME selection policy object the executor uses (and so tests can patch
+# the policy at the validation boundary).
+from executor.lender import select_lender
 from log import get_logger
 
 log = get_logger("opportunity_validation")
@@ -44,6 +48,11 @@ class ValidationResult:
     amount_in_token: str = ""
     amount_in_mode: int | None = None
     quote_method: str = ""
+    # DSS-WO-ENG-018-R1 §R1-E: the EXACT swap calldata the validation
+    # simulated — the payload the OP Stack L1 data fee is estimated over in
+    # preflight economics (empty when validation did not reach the build
+    # stage).
+    route_calldata_hex: str = ""
     # Which validation stage failed when ok is False:
     # quote_encode | quote_call | profit_gate | tx_build | gas_estimate |
     # simulation_call. Empty on success.
@@ -109,15 +118,74 @@ class OpportunityValidator:
             return self._reject(f"state moved from candidate block {block_number} to head {latest_number}")
         valid_until = context_block + 1
 
-        # Try both native contract lender modes. Mode 0 is useful when the
-        # deployed contract has Balancer; mode 1 exercises the pool flash-swap
-        # path and does not require an external lender.
+        # DSS-WO-ENG-018-R1 §R1-B: fail closed when the per-pool fee or the
+        # per-pool protocol evidence an executable route NEEDS is absent or
+        # invalid. Fees are never invented and never defaulted to an empty
+        # array for a route with pools; protocol evidence is what the V2
+        # mismatch check below runs on — without it an executable route
+        # cannot be honestly assessed.
+        from validation.route_evidence import route_fee_evidence_status, route_protocol_evidence
+        fee_status = route_fee_evidence_status(opp)
+        if fee_status != "ok":
+            return self._reject(
+                f"route fee evidence {fee_status} for a {len(opp.pools)}-pool "
+                "route — failing closed, no fees are invented (R1 §R1-B)"
+            )
+        if route_protocol_evidence(opp) is None:
+            return self._reject(
+                "route protocol/version evidence missing — the V2 fee "
+                "consistency of an executable route cannot be established "
+                "(failing closed, R1 §R1-B)"
+            )
+
+        # DSS-WO-ENG-018 WS-C: the pinned contract's V2 quote/swap math uses
+        # the FIXED 997/1000 formula (Exec.sol _swap/yieldOut via
+        # Helper.getAmountOutV2) — it never consults the pool's configured
+        # fee for a V2 pool. A V2-family pool whose actual fee differs from
+        # 0.30% therefore mismatches the contract's arithmetic (surplus
+        # retained by low-fee pools, guaranteed reverts on high-fee pools),
+        # and the route must not be marked execution-ready. Evidence-based:
+        # per-pool protocol/version metadata identifies V2 indices.
+        mismatch = self._v2_fee_mismatch(opp)
+        if mismatch:
+            return self._reject(mismatch)
+
+        # DSS-WO-ENG-018 WS-B: ONE lender-mode policy for the whole canonical
+        # path. The mode the VALIDATOR confirms is the mode economics,
+        # adversarial simulation and the final transaction construction all
+        # carry (``validated_lender_mode``). Mempool/backrun candidates
+        # deliberately execute with the pool flash-swap lender (mode 1 — the
+        # executor's mempool policy), so ONLY mode 1 is validated for them:
+        # attempting Balancer mode 0 first would validate a mode the executor
+        # never uses. Ordinary candidates ask the SAME select_lender policy
+        # the executor used to re-ask at execution time, and try the
+        # preferred mode FIRST; the other mode remains a fallback attempt
+        # whose success (recorded in validated_lender_mode) is the mode the
+        # rest of the path must use.
+        meta = opp.metadata or {}
+        arb_kind_value = getattr(getattr(opp, "arb_kind", None), "value", "")
+        is_mempool = bool(meta.get("is_mempool")) or arb_kind_value == "backrun"
+        if is_mempool:
+            mode_plan = ((1, "pool_flash_swap", False),)
+        else:
+            try:
+                preferred = select_lender(
+                    self.w3, self.chain_id, opp.tokens[0],
+                    int(meta.get("optimal_amount_in") or 0),
+                    for_mempool=False,
+                )
+                preferred_mode = int(preferred.mode)
+            except Exception as exc:
+                log.debug(f"Lender preference lookup failed ({exc}); trying flash-swap first")
+                preferred_mode = 1
+            if preferred_mode == 0:
+                mode_plan = ((0, "balancer", True), (1, "pool_flash_swap", False))
+            else:
+                mode_plan = ((1, "pool_flash_swap", False), (0, "balancer", True))
+
         attempts = []
         mode_evidence: list[dict] = []
-        for mode, lender, force_balancer in (
-            (0, "balancer", True),
-            (1, "pool_flash_swap", False),
-        ):
+        for mode, lender, force_balancer in mode_plan:
             result = self._validate_mode(
                 opp, sender, mode, lender, force_balancer, valid_until, context_block
             )
@@ -158,16 +226,25 @@ class OpportunityValidator:
                                 mode_attempts=tuple(mode_evidence))
 
     def _validate_mode(self, opp, sender, mode, lender, force_balancer, valid_until, context_block):
+        # DSS-WO-ENG-018-R1 §R1-B: the fee array comes from the ONE
+        # normalized route-fee evidence (validation/route_evidence) — the
+        # same ordered array the adversarial simulator and the final
+        # construction use. Missing/invalid evidence fails closed at the
+        # precheck above; a None here means an encoding failure, not fees.
+        from validation.route_evidence import route_fees_pip
+        fees_pip = route_fees_pip(opp)
         try:
             raw = (
                 0,
                 0,
                 [self.w3.to_checksum_address(t) for t in opp.tokens],
                 [self.w3.to_checksum_address(p) for p in opp.pools],
-                [int(x) for x in opp.metadata.get("fees_pip", [int(f * 100) for f in opp.metadata.get("fees_bps", [])])],
+                [int(x) for x in (fees_pip if fees_pip is not None else [])],
                 self.w3.to_checksum_address(opp.tokens[0]),
                 mode,
             )
+            if fees_pip is None:
+                raise ValueError("route fee evidence unavailable")
         except Exception as exc:
             # Encoding failure — the quote was never attempted.
             return ValidationResult(False, "execution_rejected", str(exc),
@@ -214,9 +291,47 @@ class OpportunityValidator:
 
         # Preserve the contract's own profitability guard while allowing a
         # controlled amount of state drift between quote and full execution.
+        # DSS-WO-ENG-018-R3 §R3-A: Stage 2/3/4 must simulate the ACTUAL
+        # final-transaction amount-selection policy. The executor builds with
+        # ``amountIn = 0`` (the contract's _determineBorrow computes the
+        # optimal borrow at execution state), so the full swap simulation
+        # here PRESERVES amountIn = 0 — the internal yieldOut re-derives the
+        # borrow at the simulated state and Exec.sol guards it with the same
+        # validated floor. The resolved quote amount (ad[0]) is retained
+        # SEPARATELY as quote evidence (amount_in_raw); substituting it into
+        # the simulated transaction would validate a policy the executor
+        # never uses. A quote that resolved NO borrow is invalid evidence —
+        # fail closed before Stage 2.
+        if amount_in_raw <= 0:
+            return ValidationResult(False, "quote_rejected",
+                                    "yieldOut resolved no borrow amount",
+                                    quote_attempted=True,
+                                    quote_returned=True,
+                                    quote_profit_wei=quote_profit,
+                                    amount_in_raw=amount_in_raw,
+                                    amount_in_token=denomination,
+                                    amount_in_mode=mode,
+                                    quote_method="exec_yieldOut",
+                                    stage_failed="quote_amount")
+        # The quote must describe the mode that was quoted. A contract echo
+        # of a different lender mode is inconsistent evidence — fail closed
+        # instead of simulating one mode while attributing the evidence to
+        # another (R3-A: the Stage-2 simulation must exercise the SAME
+        # lender mode as the validated candidate and the final transaction).
+        if len(ad) > 6 and ad[6] is not None and int(ad[6]) != mode:
+            return ValidationResult(False, "quote_rejected",
+                                    "yieldOut returned an inconsistent lender mode",
+                                    quote_attempted=True,
+                                    quote_returned=True,
+                                    quote_profit_wei=quote_profit,
+                                    amount_in_raw=amount_in_raw,
+                                    amount_in_token=denomination,
+                                    amount_in_mode=mode,
+                                    quote_method="exec_yieldOut",
+                                    stage_failed="quote_mode")
         floor = max(1, quote_profit * self.QUOTE_RETENTION_BPS // 10_000)
         ad_with_floor = (
-            int(ad[0]), floor, list(ad[2]), list(ad[3]), list(ad[4]), ad[5], int(ad[6])
+            0, floor, list(ad[2]), list(ad[3]), list(ad[4]), ad[5], int(mode)
         )
         quote_evidence = dict(
             quote_attempted=True,
@@ -231,12 +346,18 @@ class OpportunityValidator:
         )
 
         # Stage 2 — transaction build. A failure here still carries the full
-        # quote evidence obtained above.
+        # quote evidence obtained above. DSS-WO-ENG-018-R1 §R1-D: the build
+        # carries the ACTUAL policy builder-tip bps (not a zero-tip
+        # estimate), so the gas estimate and the final simulation describe
+        # the same transaction that will be constructed — a zero-tip estimate
+        # cannot be made adequate by any margin (the tip is a real payment,
+        # not noise).
+        from executor.builder import builder_tip_bps_for
         try:
             tx_builder = self.contract.functions.swap(
                 ad_with_floor,
                 force_balancer,
-                0,  # validation deliberately excludes builder tip
+                builder_tip_bps_for(opp.competition_level),
                 valid_until,
             )
             tx = tx_builder.build_transaction({
@@ -277,17 +398,61 @@ class OpportunityValidator:
             "execution_simulated",
             validated_floor_wei=floor,
             gas_estimate=gas_estimate,
+            # DSS-WO-ENG-018-R1 §R1-E: the exact simulated calldata — the L1
+            # data-fee payload evidence for OP Stack preflight economics.
+            route_calldata_hex=tx.get("data") or "",
             **quote_evidence,
         )
+
+    @staticmethod
+    def _v2_fee_mismatch(opp) -> str:
+        """Reject reason when a V2-family pool's configured fee differs from
+        the contract's fixed 997/1000 math; empty string when consistent.
+        Evidence comes from the ONE normalized route-fee array (R1 §R1-B) and
+        BOTH per-pool protocol and version lists — a V2 index is identified
+        by either; the check never guesses."""
+        from validation.route_evidence import route_fees_pip
+        fees_pip = route_fees_pip(opp)
+        if fees_pip is None:
+            return ""
+        meta = opp.metadata or {}
+        protocols = meta.get("protocols") or []
+        versions = meta.get("versions") or []
+
+        def _is_v2(entry: object) -> bool:
+            value = str(getattr(entry, "value", entry) or "").lower()
+            if not value:
+                return False
+            if value == "uniswap_v2":
+                return True
+            if value.endswith("v2") and "v3" not in value:
+                return True
+            return False
+
+        mismatched = []
+        for i, fee_pip in enumerate(fees_pip):
+            # pip = bps × 100 exactly (the normalization is lossless), so
+            # pip // 100 recovers the basis-point value.
+            fee_bps = int(fee_pip) // 100
+            is_v2 = False
+            if i < len(protocols) and _is_v2(protocols[i]):
+                is_v2 = True
+            if i < len(versions) and _is_v2(versions[i]):
+                is_v2 = True
+            if is_v2 and fee_bps != 30:
+                mismatched.append(f"pool[{i}] fee={fee_bps}bps")
+        if mismatched:
+            return (
+                "v2 fee mismatch with contract math (Exec.sol uses the fixed "
+                "997/1000 formula — a non-0.30% V2 pool must not be marked "
+                "execution-ready): " + ", ".join(mismatched)
+            )
+        return ""
 
     @staticmethod
     def _reject(reason: str) -> ValidationResult:
         """Pre-check rejection: NO validation was performed (the quote and
         simulation stages were never reached — MI-105-R1 WS-B)."""
-        return ValidationResult(False, "rejected", reason)
-
-    @staticmethod
-    def _reject(reason: str) -> ValidationResult:
         return ValidationResult(False, "rejected", reason)
 
 
@@ -342,6 +507,9 @@ def validate_many(w3, opportunities: list, chain_id: int, *, block_number: int |
             meta["quote_amount_in_denomination"] = result.amount_in_token or None
             meta["quote_amount_in_mode"] = result.amount_in_mode
             meta["quote_method"] = result.quote_method or None
+            # DSS-WO-ENG-018-R1 §R1-E: exact validated calldata for the L1
+            # data-fee estimate (OP Stack preflight economics).
+            meta["route_calldata"] = result.route_calldata_hex or None
             meta["validation_mode_attempts"] = (
                 [dict(e) for e in result.mode_attempts] if result.mode_attempts else None
             )

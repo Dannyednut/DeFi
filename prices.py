@@ -60,6 +60,12 @@ _MIN_CALL_GAP_CG = 2.1  # CoinGecko: 30 calls/min
 _MIN_CALL_GAP_BINANCE = 0.1  # Binance: generous limits
 _BACKOFF_CAP = 60.0
 
+# DSS-WO-ENG-018-R3 §R3-D: production refresh cadence for execution-economics
+# assets. Strictly inside the 60s freshness horizon (_CACHE_TTL) enforced by
+# tvl.token_price_evidence, so the background loop can maintain the required
+# observation age during normal operation.
+_REFRESH_INTERVAL_SECONDS = 45.0
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # PRICE DATA STRUCTURES
@@ -219,12 +225,91 @@ class PriceOracle:
     def start_background_refresh(
         self,
         graph,
-        interval_seconds: float = 300.0,
+        interval_seconds: "float | None" = None,
     ) -> asyncio.Task:
-        """Launch background price refresh task."""
+        """Launch background price refresh task.
+
+        DSS-WO-ENG-018-R3 §R3-D + R4 §R4-E + R5 §R5-B: the default cadence is
+        ``_REFRESH_INTERVAL_SECONDS`` (45s) — strictly INSIDE the 60s
+        freshness horizon the execution-economics boundary
+        (tvl.token_price_evidence) enforces.
+
+        ACTUAL scheduling semantics (R5-B + R6-A, stated honestly): refreshes
+        are scheduled against a FIXED DEADLINE GRID — slot k starts at
+        (first_start + k·interval). After a cycle completes, slots the
+        overrun already passed are SKIPPED (never executed as immediate
+        catch-up refreshes) and the next cycle targets the FIRST scheduled
+        slot strictly AFTER the refresh completed. Additionally (R6-A + R7-A)
+        the loop re-derives the earliest permitted start from the ACTUAL
+        previous refresh start immediately before starting each refresh:
+        the event loop can resume late from ``asyncio.sleep`` (wake-up
+        delay) — and, because asyncio.sleep uses the event loop's
+        delayed-callback mechanism whose callbacks may execute up to one
+        monotonic-clock resolution early, slightly EARLY as well. The
+        floor wait therefore RE-READS the monotonic clock after every
+        sleep and keeps waiting for the remaining duration until the
+        actual clock is at or beyond (previous_actual_start + interval) —
+        a single sleep returning is NOT trusted as proof that the floor
+        has been reached. Consequently:
+
+        * successive ACTUAL refresh START times are never less than
+          ``interval_seconds`` apart — enforced from real start times, not
+          nominal deadlines, so variable wake-up delays cannot shrink the
+          spacing;
+        * a refresh slower than the interval does NOT trigger an immediate
+          catch-up cycle — a slow or rate-limit-backed-off refresh DELAYS
+          the whole grid rather than bursting API calls;
+        * a wake that arrives before the actual-start floor — late through
+          event-loop delay, or early through timer resolution — is HELD
+          until the floor: the slot fires late (at the floor), never
+          early, never as a catch-up burst; only genuine overruns skip
+          slots;
+        * refreshes are strictly sequential (one loop, no overlap);
+        * slots can fire LATER than nominal (held by the floor, or pushed
+          out by overrun), so the interval between refresh STARTS can be
+          LONGER than the configured cadence and an observation's age can
+          exceed the horizon under overrun or sustained wake-up delays.
+
+        HONEST LIMITATION — the scheduler does NOT guarantee observations
+        stay younger than the horizon. The freshness GUARANTEE deliberately
+        lives at the CONSUMPTION boundary, not the scheduler:
+        ``tvl.token_price_evidence`` refuses every observation older than
+        the horizon and triggers a real on-demand refresh
+        (``PriceOracle.refresh_price_sync``) before an execution decision —
+        proven by the deterministic boundary tests. The maximum accepted
+        price age is NOT increased to improve candidate availability; assets
+        without trustworthy provenance stay unresolved and visible.
+        """
+        if interval_seconds is None:
+            interval_seconds = _REFRESH_INTERVAL_SECONDS
         async def _loop():
-            first = True
+            # R5-B: deadline-grid cadence. ``deadline`` is the NEXT
+            # scheduled slot; overruns skip missed slots instead of
+            # catching up immediately. R6-A: ``last_start`` is the ACTUAL
+            # monotonic time the previous refresh started — the minimum
+            # start-to-start interval is derived from it, not from nominal
+            # deadlines alone.
+            deadline = time.monotonic() + interval_seconds
+            last_start = None
             while True:
+                # R6-A + R7-A: enforce the minimum spacing from the previous
+                # ACTUAL refresh start. The sleep below targets the nominal
+                # grid slot, but the event loop can resume LATE or — because
+                # asyncio.sleep is implemented with the event loop's
+                # delayed-callback mechanism, whose callbacks may execute up
+                # to one monotonic-clock resolution early — slightly EARLY
+                # from it. A single sleep therefore proves nothing about the
+                # clock: after EVERY sleep the monotonic clock is RE-READ,
+                # and the loop keeps waiting for the remaining duration
+                # until the actual monotonic time is at or beyond the floor
+                # (last_start + interval_seconds). Only then is the next
+                # actual start recorded and the refresh begun — an early
+                # timer wake can never shorten the spacing.
+                if last_start is not None:
+                    earliest = last_start + interval_seconds
+                    while time.monotonic() < earliest:
+                        await asyncio.sleep(earliest - time.monotonic())
+                last_start = time.monotonic()  # ACTUAL start of this refresh
                 try:
                     tokens = list(graph.tokens)
                     if tokens:
@@ -234,12 +319,15 @@ class PriceOracle:
                     return
                 except Exception as e:
                     log.warning(f"Background refresh error: {e}")
-                
-                if first:
-                    first = False
-                    await asyncio.sleep(30)
-                else:
-                    await asyncio.sleep(interval_seconds)
+
+                now = time.monotonic()
+                # R5-B: skip every slot the overrun already passed — the
+                # next refresh targets the first FUTURE slot, so no
+                # catch-up burst is emitted.
+                while deadline <= now:
+                    deadline += interval_seconds
+                await asyncio.sleep(deadline - now)
+                deadline += interval_seconds
         
         self._refresh_task = asyncio.create_task(_loop(), name="price_oracle_refresh")
         return self._refresh_task
@@ -265,6 +353,39 @@ class PriceOracle:
         batch = list(self._pending_addrs)
         self._pending_addrs.clear()
         await self.refresh_all(batch)
+
+    def refresh_price_sync(self, addr: str) -> bool:
+        """Blocking refresh of ONE asset through the EXISTING sync fetchers.
+
+        DSS-WO-ENG-018-R3 §R3-D: the execution-economics boundary calls this
+        when an asset's cached evidence is stale/missing, so an execution
+        decision can be made on a genuinely fresh observation instead of
+        stale evidence or an assumed price. Uses the same Binance-symbol
+        mapping the async loop uses (``_get_binance_symbols``) with the same
+        urllib pattern as ``_fetch_native_price_sync``. Returns True only
+        when a real market observation with a source name and timestamp was
+        recorded — an asset without a provenanced sync source returns False
+        and stays unresolved (never assigned an assumed price).
+        """
+        addr = str(addr).lower()
+        symbol = self._get_binance_symbols().get(addr)
+        if not symbol:
+            return False  # no provenanced sync source for this asset
+        try:
+            import urllib.request, json
+            url = f"{_BASE_URL_BINANCE}/ticker/price?symbol={symbol.upper()}"
+            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read())
+                price = float(data["price"])
+                if price <= 0:
+                    return False
+                now = time.time()
+                self._update_price(addr, price, "binance", now)
+                return True
+        except Exception as e:
+            log.debug(f"sync refresh failed for {addr}: {e}")
+            return False
     
     # ══════════════════════════════════════════════════════════════════════════════
     # COINGECKO SOURCE

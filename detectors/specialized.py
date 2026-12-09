@@ -251,7 +251,12 @@ class LiquidationScanner(BaseDetector):
                 bonus_pct = 0.05
                 gross_usd = debt_usd * bonus_pct
                 gas_usd, _gas_wei = self._estimate_gas_usd(gas_units=500_000)
-                net_usd = gross_usd - gas_usd
+                # DSS-WO-ENG-018 WS-A/WS-D: (None, None) means gas economics
+                # are UNRESOLVED (lookup failure) — never zero-cost. Keep the
+                # gross-bonus screen, leave the net figure informational and
+                # record the unresolved state for downstream fail-closed
+                # economics.
+                net_usd = (gross_usd - gas_usd) if gas_usd is not None else gross_usd
                 
                 opp = Opportunity(
                     opp_type=OppType.LIQUIDATION,

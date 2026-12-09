@@ -62,23 +62,67 @@ class AdversarialSimulator:
         return out
 
     def _build_candidate_tx(self, opp, sender: str, block_number: int) -> dict:
+        """Build the candidate transaction from VALIDATED evidence.
+
+        DSS-WO-ENG-018 WS-B: the lender mode is the mode the validator
+        CONFIRMED (``validated_lender_mode``) — never a hardcoded Balancer
+        mode 0. The adversarial simulation must model the ACTUAL candidate
+        mode; silently simulating a different lender mode would "validate" a
+        transaction that is never constructed.
+
+        DSS-WO-ENG-018 WS-C: the builder tip is the SHARED policy tip
+        (``builder_tip_bps_for``) — the same bps the final constructed
+        transaction carries, so the simulation's economics match the real
+        execution (Exec.sol pays the tip only on the WETH-profit path).
+
+        DSS-WO-ENG-018 WS-A: no ``yieldOut`` re-quote — the validated profit
+        floor and mode are REUSED from the validator. At the same enforced
+        block a re-quote is a pure view call and would add one full EVM route
+        execution and one RPC round-trip without adding any evidence.
+        """
         if not self.contract:
             raise RuntimeError("no ArbExec configured")
-        meta = opp.metadata
-        fees = meta.get("fees_pip", [int(f * 100) for f in meta.get("fees_bps", [])])
+        meta = opp.metadata or {}
+        validated_mode = meta.get("validated_lender_mode")
+        if validated_mode is None:
+            raise RuntimeError(
+                "validated lender mode missing — the adversarial simulation "
+                "refuses to model an unvalidated lender mode (WS-B)"
+            )
+        mode = int(validated_mode)
+        floor = meta.get("validated_profit_floor_wei")
+        if not floor or int(floor) <= 0:
+            raise RuntimeError(
+                "validated profit floor missing — the adversarial simulation "
+                "fails closed instead of deriving an unvalidated floor"
+            )
+        # DSS-WO-ENG-018-R1 §R1-C: the candidate transaction uses the SAME
+        # amount-selection policy as the final mempool execution —
+        # ``amountIn = 0`` with the contract computing its optimal borrow at
+        # execution state (Exec.sol _determineBorrow). Inserting the
+        # validator's positive quote amount here would simulate a DIFFERENT
+        # amount-selection policy than the transaction actually submitted.
+        # The validated retention floor and the validated mode are reused;
+        # no quote call is added.
+        from executor.builder import builder_tip_bps_for
+        from validation.route_evidence import route_fees_pip
+        fees = route_fees_pip(opp)
+        if fees is None:
+            raise RuntimeError(
+                "route fee evidence unavailable — the adversarial simulation "
+                "never invents fees (R1 §R1-B)"
+            )
         raw = (
-            0, 0,
+            0, int(floor),
             [self.w3.to_checksum_address(t) for t in opp.tokens],
             [self.w3.to_checksum_address(p) for p in opp.pools],
             [int(x) for x in fees],
-            self.w3.to_checksum_address(opp.tokens[0]), 0,
+            self.w3.to_checksum_address(opp.tokens[0]), mode,
         )
-        ad, quote = self.contract.functions.yieldOut(raw).call(block_identifier=block_number)
-        if int(quote) <= 0:
-            raise RuntimeError("candidate quote is non-positive")
-        floor = max(1, int(quote) * 9000 // 10000)
-        ad = (int(ad[0]), floor, list(ad[2]), list(ad[3]), list(ad[4]), ad[5], int(ad[6]))
-        tx = self.contract.functions.swap(ad, True, 0, int(block_number) + 1).build_transaction({
+        tx = self.contract.functions.swap(
+            raw, mode == 0, builder_tip_bps_for(opp.competition_level),
+            int(block_number) + 1,
+        ).build_transaction({
             "from": sender, "chainId": self.chain_id, "value": 0,
         })
         tx["to"] = self.w3.to_checksum_address(self.address)

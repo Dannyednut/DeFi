@@ -14,6 +14,8 @@ WETH-or-token-denominated value instead of $0 when prices are unknown.
 from __future__ import annotations
 
 import math
+import time
+
 import requests
 from typing import Optional, TYPE_CHECKING
 
@@ -140,7 +142,7 @@ def token_price(addr: str) -> Optional[float]:
         price = _oracle.get_price(addr)
         if price is not None:
             return price
-            
+
     # 2. Check Graph Metadata (DEX-derived ETH or direct USD)
     if _graph_ref is not None:
         addr_lower = addr.lower()
@@ -149,7 +151,7 @@ def token_price(addr: str) -> Optional[float]:
             # 2a. Direct USD price from rich subgraphs
             if meta.get("usd_price"):
                 return meta["usd_price"]
-            
+
             # 2b. Derived ETH conversion
             if meta.get("derived_eth"):
                 native_price = _oracle.get_native_price() if _oracle else _NATIVE_PRICE_USD
@@ -157,6 +159,118 @@ def token_price(addr: str) -> Optional[float]:
 
     # 3. Fallback
     return _FALLBACK.get(addr.lower())
+
+
+# Maximum age of a market price observation accepted as CURRENT evidence at
+# the economics boundary — the same horizon the price oracle's own cache TTL
+# enforces for refresh scheduling (prices._CACHE_TTL).
+_PRICE_EVIDENCE_MAX_AGE_SECONDS = 60.0
+
+
+def token_price_evidence(addr: str, *, allow_refresh: bool = True) -> "Optional[dict]":
+    """CURRENT market-evidence USD price with provenance, or ``None``.
+
+    DSS-WO-ENG-018-R2 §R2-D + R3 §R3-C/§R3-D: the canonical economics
+    boundary must consume prices that are provably CURRENT MARKET
+    OBSERVATIONS. This helper uses the EXISTING price oracle's own source
+    and timestamp information
+    (PriceOracle.get_price_with_sources) and accepts a price only when:
+
+      * the source is a NON-config MARKET observation (a cache entry seeded
+        from configuration — source ``"config"`` — is an assumed value,
+        never a market observation);
+      * the observation is within ``_PRICE_EVIDENCE_MAX_AGE_SECONDS``
+        (``get_price()`` happily returns expired entries while scheduling a
+        refresh — economics must not consume them);
+      * the price and timestamp are finite, positive numbers (NaN/infinite
+        prices and invalid timestamps are rejected, not blended in).
+
+    DSS-WO-ENG-018-R3 §R3-C: the ACCEPTED PRICE is the value of the one
+    selected eligible market source (highest oracle weight, newest
+    timestamp as tie-break — the oracle's own weight table, no new
+    service). The oracle's weighted aggregate (``agg.price_usd``) is NOT
+    used: ``_update_price`` keeps stale and configuration sources in the
+    blend with reduced weights, so a fresh observation can be accepted
+    while the aggregate is still influenced by values that are not current
+    market evidence. The provenance (``sources``) lists EVERY eligible
+    observation that contributed to the selection — stale and configuration
+    entries appear nowhere.
+
+    Graph-metadata and fallback prices carry no source/timestamp provenance
+    and are therefore never returned here. ``None`` = no reliable fresh
+    market evidence → callers fail closed (economics unresolved).
+
+    No new oracle or pricing service is introduced — this is a strict,
+    provenance-aware read of the existing one.
+    """
+    if _oracle is None:
+        return None
+    evidence = _eligible_price_evidence(addr)
+    if evidence is None and allow_refresh:
+        # DSS-WO-ENG-018-R3 §R3-D: trigger a REAL refresh through the
+        # existing oracle before allowing an execution decision on a stale
+        # asset — never silently accept stale evidence, never assume a price.
+        try:
+            refreshed = _oracle.refresh_price_sync(addr)
+        except Exception:
+            refreshed = False
+        if refreshed:
+            evidence = _eligible_price_evidence(addr)
+    return evidence
+
+
+def _eligible_price_evidence(addr: str) -> "Optional[dict]":
+    """Eligibility filter over the oracle's own per-source evidence."""
+    try:
+        agg = _oracle.get_price_with_sources(addr)
+    except Exception:
+        return None
+    if agg is None or not getattr(agg, "sources", None):
+        return None
+    now = time.time()
+    eligible = []
+    for s in agg.sources:
+        name = str(getattr(s, "name", "") or "")
+        if name.lower() in ("config",):
+            continue  # configuration seeding is never market evidence
+        price = getattr(s, "price", None)
+        ts = getattr(s, "timestamp", None)
+        if isinstance(price, bool) or not isinstance(price, (int, float)):
+            continue
+        price = float(price)
+        if not math.isfinite(price) or price <= 0:
+            continue  # NaN / inf / non-positive — rejected, never blended
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            continue
+        ts = float(ts)
+        if not math.isfinite(ts) or ts <= 0:
+            continue  # invalid timestamp — rejected
+        age = now - ts
+        if age < 0 or age > _PRICE_EVIDENCE_MAX_AGE_SECONDS:
+            continue  # stale (or future) — get_price() may still serve it
+        try:
+            weight = float(_oracle._get_source_weight(name))
+        except Exception:
+            weight = 0.1
+        eligible.append({
+            "source": name,
+            "price_usd": price,
+            "timestamp": ts,
+            "age_seconds": age,
+            "weight": weight,
+        })
+    if not eligible:
+        return None  # config-only, all-stale or invalid evidence
+    # The oracle's OWN weight table selects the observation whose value is
+    # used (newest timestamp breaks weight ties) — no new pricing logic.
+    selected = max(eligible, key=lambda e: (e["weight"], e["timestamp"]))
+    return {
+        "price_usd": selected["price_usd"],
+        "source": selected["source"],
+        "timestamp": selected["timestamp"],
+        "age_seconds": selected["age_seconds"],
+        "sources": eligible,  # every contributing observation
+    }
 
 
 def token_decimals(addr: str) -> int:
@@ -175,6 +289,25 @@ def token_decimals(addr: str) -> int:
             
     # 3. Default
     return 18
+
+
+def token_decimals_or_none(addr: str) -> int | None:
+    """Decimals with an explicit UNKNOWN result — never an assumed value.
+
+    DSS-WO-ENG-018 WS-D: ``token_decimals`` silently returns 18 when nothing
+    is known about a token. Economics that convert token base units must not
+    consume that assumption as evidence: callers that cannot tolerate an
+    invented decimal count use this accessor and treat ``None`` as
+    "economics unresolved" (fail closed) instead of a silent 18.
+    """
+    addr_lower = addr.lower()
+    if addr_lower in _DECIMALS:
+        return _DECIMALS[addr_lower]
+    if _graph_ref is not None:
+        meta = _graph_ref.token_metadata.get(addr_lower)
+        if meta and meta.get("decimals"):
+            return int(meta["decimals"])
+    return None
 
 
 def is_known_token(addr: str) -> bool:

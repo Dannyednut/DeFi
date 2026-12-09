@@ -46,6 +46,8 @@ import os
 import pathlib
 import sys
 import unittest
+import time
+
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -89,8 +91,16 @@ def _mempool_opp(metadata: dict | None = None) -> Opportunity:
         "quote_profit_wei": VALIDATED_QUOTE_WEI,
         "validated_gas_units": 260_000,
         "validated_lender_mode": 1,
+        "quote_amount_in_raw": 2_500_000, "quote_amount_in_mode": 1,
         "validated_lender": "pool_flash_swap",
         "gas_price_wei": 2_000_000_000,
+        "fees_pip": [3000, 3000],
+        "validation_block": 100,
+        "validation_block_hash": "0x" + "ab" * 32, "quote_returned": True,
+        "gas_fee_envelope": {"base_fee_wei": 100_000_000_000, "priority_fee_wei": 2_000_000_000, "effective_gas_price_wei": 102000000000, "max_fee_per_gas_wei": 122_000_000_000},
+                    # R1-D/§R1-F: canonical economics evidence + the approved fee envelope the
+                    # final pre-sign re-check consumes.
+                    "execution_economics": {"gross_profit_token": 1234567, "gas_cost_token": 0, "flashloan_fee_token": 0, "protocol_cost_token": 0, "builder_tip_token": 0, "builder_tip_bps": 0, "builder_tip_paid_path": False, "execution_buffer_token": 0, "deterministic_net_token": 1234567, "gas_units": 260000, "gas_units_source": "validated", "gas_price_wei": 102000000000, "gas_price_basis": "expected_effective_eip1559", "gas_cost_native_wei": 0, "fee_model": "eip1559", "l1_data_fee_wei": 0, "l1_data_fee_source": "none_no_separate_l1_component", "native_price_usd": 3000.0, "native_price_source": "oracle", "profit_token_decimals": 18, "profit_token_price_usd": 1000000000000000.0, "net_profit_usd": 0.0},
         "economics_profitable": True,
     }
     meta.update(metadata or {})
@@ -154,6 +164,27 @@ class _EnabledExecutorTestMixin:
         self.addCleanup(self.relay_patch.stop)
 
         self.executor = ArbExecutor(MagicMock(), chain_id=SEPOLIA)
+        # R3 harness evidence (R3-B/R3-E): a resolvable head inside the
+        # validated window, and the pre-sign requote the executor performs.
+        self.executor.w3.eth.block_number = 100
+        self.executor._arb_exec.functions.yieldOut.return_value.call.return_value = (
+            (2_500_000, 10**24, [], [], [], "", 1), 10**24)
+        # R4 harness evidence: canonical validation-block read (R4-C), live
+        # Balancer collector WAD read (R4-B), current pre-sign price
+        # observations within the freshness horizon (R4-A).
+        self.executor.w3.eth.get_block.return_value = {
+            "number": 100, "hash": "0x" + "ab" * 32}
+        patch("executor.executor.balancer_flash_loan_fee_wad",
+              return_value=5_000_000_000_000_000).start()
+        from config import get_chain as _gc
+        _native_addr = _gc(SEPOLIA).wrapped_native
+        def _fresh_ev(addr, _pp=1000000000000000.0):
+            is_native = str(addr).lower() == str(_native_addr).lower()
+            p = 3000.0 if is_native else _pp
+            return {"price_usd": p, "source": "binance",
+                    "timestamp": time.time(), "age_seconds": 1.0, "sources": []}
+        patch("executor.executor.token_price_evidence",
+              side_effect=_fresh_ev).start()
         # Sepolia has no FLASHBOTS_RPCS entry → use_flashbots is False;
         # the simulation-refresh test arms it explicitly with a mocked
         # simulation.
@@ -171,7 +202,7 @@ class TestMempoolExecutionPreparation(_EnabledExecutorTestMixin, unittest.TestCa
         consistently: result construction AND the contract minProfit."""
         result = self.executor.submit(_mempool_opp())
         self.assertIsNotNone(result)
-        self.assertTrue(result.success)
+        self.assertEqual(result.outcome, "submitted")  # WS-E: relay acceptance ≠ confirmed inclusion
         # The validated floor — not the raw quote — is the authoritative
         # profit value of the promoted candidate.
         self.assertEqual(result.profit_wei, VALIDATED_FLOOR_WEI)
@@ -269,14 +300,16 @@ class TestMempoolExecutionPreparation(_EnabledExecutorTestMixin, unittest.TestCa
                           return_value=sim) as sim_mock:
             result = self.executor.submit(_mempool_opp())
         self.assertIsNotNone(result)
-        self.assertTrue(result.success)
+        self.assertEqual(result.outcome, "submitted")  # WS-E: relay acceptance ≠ confirmed inclusion
         sim_mock.assert_called_once()
         # The contract guard is UNCHANGED: still the validated floor —
         # never gas_fee_wei * 1.2, never any other simulation figure.
         arb_data = self.build_tx.call_args.kwargs["arb_data"]
         self.assertEqual(arb_data["minProfit"], VALIDATED_FLOOR_WEI)
         # The gas-limit estimate IS refined from the measured gas_used.
-        self.assertEqual(self.build_tx.call_args.kwargs["gas_units"], 240_000)
+        # WS-A.5: the measured gas carries the documented GAS_MULTIPLIER
+        # margin (ceil(240_000 × 1.2)) on the LIMIT only — economics unchanged.
+        self.assertEqual(self.build_tx.call_args.kwargs["gas_units"], 288_000)
         # The validated floor remains the reported profit value.
         self.assertEqual(result.profit_wei, VALIDATED_FLOOR_WEI)
 
@@ -306,7 +339,11 @@ class TestSubmitOutcomeTaxonomyAndAudit(_EnabledExecutorTestMixin, unittest.Test
         audited as the distinct outcome 'skipped' and returned as None."""
         # An ordinary-path opportunity with no viable amount skips
         # before any execution attempt.
-        opp = _mempool_opp({"is_mempool": False, "arb_data": None})
+        # the scenario IS "no viable amount evidence": strip the quote bundle
+        # the shared fixture carries (R4-D fail-closed evidence completeness)
+        opp = _mempool_opp({"is_mempool": False, "arb_data": None,
+                            "quote_returned": False, "quote_amount_in_raw": None,
+                            "quote_amount_in_mode": None})
         result = self.executor.submit(opp)
         self.assertIsNone(result)  # skip, not a failure
         self.assertEqual(self._audit_outcomes(), ["skipped"])
@@ -338,8 +375,11 @@ class TestSubmitOutcomeTaxonomyAndAudit(_EnabledExecutorTestMixin, unittest.Test
         self.assertEqual(self._audit_outcomes(), ["failed"])
 
     def test_successful_attempt_audits_success(self):
-        self.assertTrue(self.executor.submit(_mempool_opp()).success)
-        self.assertEqual(self._audit_outcomes(), ["success"])
+        # WS-E: the mocked relay acceptance is outcome="submitted" — its own
+        # distinct audit outcome, never conflated with confirmed success.
+        result = self.executor.submit(_mempool_opp())
+        self.assertEqual(result.outcome, "submitted")
+        self.assertEqual(self._audit_outcomes(), ["submitted"])
 
     def test_audit_failure_never_masks_outcome(self):
         """If the audit write itself fails, the actual execution outcome
@@ -347,7 +387,7 @@ class TestSubmitOutcomeTaxonomyAndAudit(_EnabledExecutorTestMixin, unittest.Test
         self.audit_mock.side_effect = OSError("disk full")
         result = self.executor.submit(_mempool_opp())
         self.assertIsNotNone(result)
-        self.assertTrue(result.success)
+        self.assertEqual(result.outcome, "submitted")  # WS-E: relay acceptance ≠ confirmed inclusion
         self.assertEqual(result.tx_hash, "0xabc")
 
     def test_disabled_switch_keeps_disabled_run_behaviour(self):

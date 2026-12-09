@@ -334,7 +334,12 @@ def _run_background_async(
     async def _main_coro():
         c_tasks = await crawler.start()
         m_tasks = await mempool.start()
-        o_task  = oracle.start_background_refresh(graph, interval_seconds=300)
+        # DSS-WO-ENG-018-R3 §R3-D: the production refresh cadence is the
+        # oracle's _REFRESH_INTERVAL_SECONDS (45s) — strictly inside the 60s
+        # freshness horizon the execution-economics boundary enforces (the
+        # old explicit 300s could leave prices 5× older than economics
+        # accept).
+        o_task  = oracle.start_background_refresh(graph)
         all_bg  = c_tasks + m_tasks + [o_task]
 
         # Wait for the shutdown signal without blocking the event loop

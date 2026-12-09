@@ -94,7 +94,6 @@ class TestRestartedDiscoveryEndToEnd(unittest.TestCase):
 
         with mock.patch.object(detectors_base, "ARB_EXEC_ADDRESS", ""), \
                 mock.patch.object(cycles_mod, "ARB_EXEC_ADDRESS", ""), \
-                mock.patch.object(cycles_mod, "MIN_PROFIT_USD", 0.0), \
                 mock.patch.object(validation_mod, "validate_many",
                                   lambda w3, opps, chain_id, **kw: list(opps)):
             detector = cycles_mod.CycleDetector(StubW3(), graph, None, None, 1)

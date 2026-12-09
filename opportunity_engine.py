@@ -11,7 +11,6 @@ import time
 
 from logger import Opportunity, ValidationStage
 from optimizer.opportunity_ranker import rank, RankConfig
-from config import NATIVE_PRICE_USD
 from bounded_discovery import BoundedDiscoveryConfig, RankedPairUniverse, pool_is_searchable
 from log import get_logger
 
@@ -1010,7 +1009,14 @@ class OpportunityEngine:
             if result.ok:
                 meta["validation_status"] = ValidationStage.ADVERSARIAL_SIMULATED.value
                 meta["execution_ready"] = True
-                meta["validated_gas_units"] = result.gas_estimate
+                # DSS-WO-ENG-018 WS-B: the adversarial measurement stays in
+                # its OWN evidence key — it must NOT overwrite
+                # validated_gas_units (a different measurement stage of the
+                # canonical path). The executor picks the final gas estimate
+                # explicitly: adversarial (the actual candidate mode's
+                # measured gas) when present, else the validated estimate,
+                # then applies the documented margin.
+                meta["adversarial_gas_units"] = result.gas_estimate
             else:
                 meta["execution_ready"] = False
                 meta["validation_status"] = ValidationStage.REJECTED.value
@@ -1034,16 +1040,83 @@ class OpportunityEngine:
         ready = [o for o in candidates if o.metadata.get("execution_simulated", False)
                  and o.metadata.get("execution_ready", False)]
         rejected = [o for o in candidates if o not in ready]
-        try: gas_price = int(self.w3.eth.gas_price)
-        except Exception: gas_price = 0
+        # DSS-WO-ENG-018 WS-A.6/WS-D: stamp the EXPECTED EIP-1559 effective
+        # gas price (base + priority) from the shared fee envelope — the same
+        # envelope the transaction builder uses. A fee-basis failure leaves
+        # gas economics UNRESOLVED (never zero): canonical economics then
+        # fail closed with an explicit unresolved status instead of assuming
+        # free execution. The maxFeePerGas worst-case ceiling is never
+        # substituted as the ordinary expected cost.
+        from executor.builder import estimate_fee_envelope, fee_model_for, estimate_l1_data_fee, SIGNED_TX_ENVELOPE_ALLOWANCE_BYTES
+        from executor.lender import balancer_flash_loan_fee_wad
+        envelope = estimate_fee_envelope(self.w3)
+        # DSS-WO-ENG-018-R1 §R1-A: EXACT WAD integer evidence from the
+        # ProtocolFeesCollector (Vault → collector); never a float-converted
+        # percentage. Unresolvable → explicit unresolved flag (no assumed
+        # zero fee).
+        balancer_fee_wad = balancer_flash_loan_fee_wad(self.w3, self.chain_id)
+        # DSS-WO-ENG-018-R1 §R1-E: the chain's fee model decides whether an
+        # L1 data-availability fee must be established per candidate (OP
+        # Stack: yes, over the validated route calldata + signed-envelope
+        # allowance; Arbitrum: included in estimate/receipt, never added).
+        chain_fee_model = fee_model_for(self.chain_id)
         for opp in ready:
             meta = dict(opp.metadata)
-            meta["gas_price_wei"] = gas_price
+            if envelope is not None:
+                meta["gas_price_wei"] = int(envelope.effective_gas_price_wei)
+                meta["gas_fee_envelope"] = {
+                    "base_fee_wei": envelope.base_fee_wei,
+                    "priority_fee_wei": envelope.priority_fee_wei,
+                    "effective_gas_price_wei": envelope.effective_gas_price_wei,
+                    "max_fee_per_gas_wei": envelope.max_fee_per_gas_wei,
+                }
+            else:
+                meta["gas_price_unresolved"] = True
+            if balancer_fee_wad is not None:
+                meta["balancer_flash_loan_fee_wad"] = int(balancer_fee_wad)
+            else:
+                meta["balancer_flash_loan_fee_unresolved"] = True
+            if chain_fee_model == "opstack_l1_data_fee":
+                route_calldata = meta.get("route_calldata")
+                if route_calldata:
+                    try:
+                        payload = bytes.fromhex(str(route_calldata)[2:] if str(route_calldata).startswith("0x") else str(route_calldata))
+                        payload += b"\xff" * SIGNED_TX_ENVELOPE_ALLOWANCE_BYTES
+                        l1_fee = estimate_l1_data_fee(self.w3, self.chain_id, payload)
+                    except Exception:
+                        l1_fee = None
+                    if l1_fee is not None:
+                        meta["l1_data_fee_wei"] = int(l1_fee)
+                    else:
+                        meta["l1_data_fee_unresolved"] = True
+                else:
+                    meta["l1_data_fee_unresolved"] = True
             meta["state_validated_at"] = time.time()
             opp.metadata = meta
         if ready:
-            from optimizer.opportunity_economics import enrich_many
-            ready = enrich_many(ready, native_price_usd=NATIVE_PRICE_USD)
+            from optimizer.opportunity_economics import enrich_many, EconomicsConfig
+            from config import MIN_PROFIT_USD
+            # DSS-WO-ENG-018 WS-D: ONE authoritative minimum-net-profit
+            # policy — the env-configured MIN_PROFIT_USD — applied after the
+            # complete economics calculation. Unresolved-economics candidates
+            # stay visible (they remain in the pipeline result and the shadow
+            # record with their unresolved status) but are never execution-
+            # ready and are not ranked as ready.
+            # DSS-WO-ENG-018-R1 §R1-G: no static native price is passed —
+            # enrich resolves the CURRENT oracle valuation for the chain's
+            # wrapped-native asset itself and fails closed when it cannot.
+            ready = enrich_many(
+                ready,
+                cfg=EconomicsConfig(min_net_profit_usd=float(MIN_PROFIT_USD)),
+            )
+            unresolved = [o for o in ready if o.metadata.get("economics_status") == "unresolved"]
+            for opp in unresolved:
+                # Keep the unresolved candidate fully visible (it stays in the
+                # pipeline result and the shadow record with its status);
+                # only the execution-ready flag is withdrawn.
+                meta = dict(opp.metadata)
+                meta["execution_ready"] = False
+                opp.metadata = meta
             ready = [o for o in ready if o.metadata.get("economics_profitable", False)]
             if rank_ready:
                 ready = rank(ready, now=time.time(), cfg=self.rank_config)[:self.max_ready]

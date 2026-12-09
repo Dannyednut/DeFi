@@ -122,6 +122,9 @@ def _opp(pools, tokens, *, block=100, arb_kind=ArbKind.CYCLE, detector="cycles",
         "is_mempool": is_mempool,
         "quote_profit_wei": 12345,
         "optimal_amount_in": 10**18,
+        # DSS-WO-ENG-018-R1 §R1-B: per-pool protocol evidence an executable
+        # route needs for the V2 fee-consistency check (fail closed without it)
+        "protocols": ["uniswap_v2"] * len(pools),
     }
     base_meta.update(meta or {})
     return Opportunity(

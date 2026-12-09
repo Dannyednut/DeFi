@@ -79,7 +79,7 @@ def test_execution_validation_requires_full_evm_simulation(monkeypatch):
         chain_id=1,
         block_number=100,
         tokens=ad[2], pools=ad[3], dexes=["UniswapV2", "UniswapV3"],
-        metadata={"execution_supported": True, "fees_pip": [3000,3000]},
+        metadata={"execution_supported": True, "fees_pip": [3000,3000], "protocols": ["uniswap_v3", "uniswap_v3"]},
     )
     result = validator.validate(opp, block_number=100)
     assert result.ok

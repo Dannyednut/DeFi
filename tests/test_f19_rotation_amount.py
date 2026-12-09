@@ -243,7 +243,6 @@ class TestFallbackQuotePath(unittest.TestCase):
 
         with mock.patch.object(detectors_base, "ARB_EXEC_ADDRESS", ""), \
                 mock.patch.object(cycles_mod, "ARB_EXEC_ADDRESS", ""), \
-                mock.patch.object(cycles_mod, "MIN_PROFIT_USD", 0.0), \
                 mock.patch.object(cycles_mod.CycleDetector, "simulate_cycle", spy):
             detector = cycles_mod.CycleDetector(StubW3(), graph, None, None, 1)
             opportunities = detector.on_block(100, touched_pools=frozenset({P3}))
@@ -258,8 +257,7 @@ class TestFallbackQuotePath(unittest.TestCase):
         init_prices(WETH_PRICE, WETH, [USDC])
         graph = build_profitable_graph(USDC, 1.0, 6)
         with mock.patch.object(detectors_base, "ARB_EXEC_ADDRESS", ""), \
-                mock.patch.object(cycles_mod, "ARB_EXEC_ADDRESS", ""), \
-                mock.patch.object(cycles_mod, "MIN_PROFIT_USD", 0.0):
+                mock.patch.object(cycles_mod, "ARB_EXEC_ADDRESS", ""):
             detector = cycles_mod.CycleDetector(StubW3(), graph, None, None, 1)
             opportunities = detector.on_block(100, touched_pools=frozenset({P3}))
 

@@ -111,7 +111,6 @@ def patch_quote_path(min_profit=0.0, validate=None):
     stack = ExitStack()
     stack.enter_context(mock.patch.object(detectors_base, "ARB_EXEC_ADDRESS", ""))
     stack.enter_context(mock.patch.object(cycles_mod, "ARB_EXEC_ADDRESS", ""))
-    stack.enter_context(mock.patch.object(cycles_mod, "MIN_PROFIT_USD", min_profit))
     stack.enter_context(mock.patch.object(
         validation_mod, "validate_many",
         validate or (lambda w3, opps, chain_id, **kw: list(opps))))

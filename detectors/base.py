@@ -156,24 +156,35 @@ class BaseDetector(ABC):
         price = _oracle_price(token_address) or NATIVE_PRICE_USD
         return (wei / 1e18) * price
     
-    def _estimate_gas_usd(self, gas_units: int = DEFAULT_GAS_UNITS) -> tuple[float, int]:
+    def _estimate_gas_usd(self, gas_units: int = DEFAULT_GAS_UNITS) -> tuple[float | None, int | None]:
         """Estimate gas cost. Returns ``(gas_cost_usd, gas_cost_wei)``.
 
         The declared ``float`` return type previously contradicted the
         tuple actually returned on success (and ``0.0`` on failure), which
         broke scalar consumers such as LiquidationScanner.on_block.
+
+        DSS-WO-ENG-018 WS-A/WS-D: a failure (gas-price RPC error, missing
+        native price) now returns ``(None, None)`` instead of a zero-cost
+        estimate — a gas-price lookup failure must NEVER become zero gas,
+        and the tuple shape is preserved for every caller. A ``None`` gas
+        estimate means "gas economics unresolved": detectors keep their
+        gross/viability screening but must not net a gas cost they do not
+        have, and downstream economics fail closed rather than assume
+        free execution.
         """
         try:
             from config import get_chain
             native_addr = get_chain().wrapped_native
             native_price = _oracle_price(native_addr) or NATIVE_PRICE_USD
             gas_price_wei = self.w3.eth.gas_price
+            if not gas_price_wei or gas_price_wei <= 0:
+                raise ValueError("gas-price lookup returned no positive price")
             gas_cost_wei = gas_price_wei * gas_units * GAS_MULTIPLIER
             gas_cost_eth = gas_cost_wei / 1e18
             return gas_cost_eth * native_price, gas_cost_wei
         except Exception as e:
             log.debug(f"Gas cost estimate failed: {e}")
-            return 0.0
+            return None, None
     
     def _reserve_math_out(
         self,

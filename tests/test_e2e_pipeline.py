@@ -6,6 +6,7 @@ optimizer/opportunity_economics.py, execution_router.py) with mocked RPC
 edges only where a live chain is genuinely required (contract eth_calls).
 """
 import sys
+import time
 sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parents[1]))
 
 
@@ -107,14 +108,15 @@ def test_full_pipeline_end_to_end(monkeypatch):
     # viability screen, not the optimal-size trade (that's a downstream
     # optimizer/validation responsibility, exercised in later stages below).
     # At a $10 probe, our constructed ~5% spread yields real but small profit
-    # (~$0.40) that the real default MIN_PROFIT_USD=$1.00 correctly rejects at
-    # THIS probe size -- that's the gate doing its job, not a bug. Lowering it
-    # here tests the detection mechanism itself; the real threshold is exercised
-    # against the properly-sized trade at the validation stage further down.
+    # (~$0.40). DSS-WO-ENG-018 WS-A: the detector no longer applies a
+    # MIN_PROFIT_USD net gate to the nominal probe (a probe charged the full
+    # final-trade gas used to discard genuinely profitable larger trades);
+    # detection keeps gross/viability screening only and the authoritative
+    # minimum-net-profit decision happens on execution-grade evidence at the
+    # canonical economics enrichment (exercised in stage 4 below).
     with patch("detectors.cycles.token_price", side_effect=lambda addr: 2000.0 if addr.lower() == WETH.lower() else None), \
          patch("graph.token_price", side_effect=lambda addr: 2000.0 if addr.lower() == WETH.lower() else None), \
-         patch("tvl.token_price", side_effect=lambda addr: 2000.0 if addr.lower() == WETH.lower() else None), \
-         patch("detectors.cycles.MIN_PROFIT_USD", 0.01):
+         patch("tvl.token_price", side_effect=lambda addr: 2000.0 if addr.lower() == WETH.lower() else None):
         opps = detector.simulate_and_build([cycle], block_number=100, gas_usd=0.0, gas_wei=0)
 
     print(f"simulate_and_build() returned {len(opps)} Opportunity object(s)")
@@ -223,8 +225,8 @@ def test_full_pipeline_end_to_end(monkeypatch):
     opp.metadata["gas_units"] = result.gas_estimate
     opp.metadata["gas_price_wei"] = 20_000_000_000  # 20 gwei
 
-    with patch("optimizer.opportunity_economics.token_price", return_value=2000.0), \
-         patch("optimizer.opportunity_economics.token_decimals", return_value=18):
+    with patch("optimizer.opportunity_economics.token_price_evidence", return_value={"price_usd": 2000.0, "source": "binance", "timestamp": time.time(), "age_seconds": 0.0}), \
+         patch("optimizer.opportunity_economics.token_decimals_or_none", return_value=18):
         enriched = enrich(opp, cfg=EconomicsConfig(execution_buffer_bps=300), native_price_usd=2000.0)
 
     econ = enriched.metadata["execution_economics"]
@@ -291,8 +293,8 @@ def test_full_pipeline_end_to_end(monkeypatch):
     opp2.metadata["gas_units"] = result2.gas_estimate
     opp2.metadata["gas_price_wei"] = 20_000_000_000
 
-    with patch("optimizer.opportunity_economics.token_price", return_value=2000.0), \
-         patch("optimizer.opportunity_economics.token_decimals", return_value=18):
+    with patch("optimizer.opportunity_economics.token_price_evidence", return_value={"price_usd": 2000.0, "source": "binance", "timestamp": time.time(), "age_seconds": 0.0}), \
+         patch("optimizer.opportunity_economics.token_decimals_or_none", return_value=18):
         enriched2 = enrich(opp2, cfg=EconomicsConfig(execution_buffer_bps=300), native_price_usd=2000.0)
 
     econ2 = enriched2.metadata["execution_economics"]

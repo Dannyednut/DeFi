@@ -239,13 +239,18 @@ class PriceOracle:
         (first_start + k·interval). After a cycle completes, slots the
         overrun already passed are SKIPPED (never executed as immediate
         catch-up refreshes) and the next cycle targets the FIRST scheduled
-        slot strictly AFTER the refresh completed. Additionally (R6-A) the
-        loop re-derives the earliest permitted start from the ACTUAL
+        slot strictly AFTER the refresh completed. Additionally (R6-A + R7-A)
+        the loop re-derives the earliest permitted start from the ACTUAL
         previous refresh start immediately before starting each refresh:
         the event loop can resume late from ``asyncio.sleep`` (wake-up
-        delay), and a wake that arrives before (previous_actual_start +
-        interval) is HELD until that floor instead of shortening the
-        spacing. Consequently:
+        delay) — and, because asyncio.sleep uses the event loop's
+        delayed-callback mechanism whose callbacks may execute up to one
+        monotonic-clock resolution early, slightly EARLY as well. The
+        floor wait therefore RE-READS the monotonic clock after every
+        sleep and keeps waiting for the remaining duration until the
+        actual clock is at or beyond (previous_actual_start + interval) —
+        a single sleep returning is NOT trusted as proof that the floor
+        has been reached. Consequently:
 
         * successive ACTUAL refresh START times are never less than
           ``interval_seconds`` apart — enforced from real start times, not
@@ -254,9 +259,11 @@ class PriceOracle:
         * a refresh slower than the interval does NOT trigger an immediate
           catch-up cycle — a slow or rate-limit-backed-off refresh DELAYS
           the whole grid rather than bursting API calls;
-        * a grid slot whose wake-up arrives slightly late but before the
-          actual-start floor is HELD and fires late (at the floor) rather
-          than being skipped; only genuine overruns skip slots;
+        * a wake that arrives before the actual-start floor — late through
+          event-loop delay, or early through timer resolution — is HELD
+          until the floor: the slot fires late (at the floor), never
+          early, never as a catch-up burst; only genuine overruns skip
+          slots;
         * refreshes are strictly sequential (one loop, no overlap);
         * slots can fire LATER than nominal (held by the floor, or pushed
           out by overrun), so the interval between refresh STARTS can be
@@ -285,22 +292,23 @@ class PriceOracle:
             deadline = time.monotonic() + interval_seconds
             last_start = None
             while True:
-                # R6-A: enforce the minimum spacing from the previous
+                # R6-A + R7-A: enforce the minimum spacing from the previous
                 # ACTUAL refresh start. The sleep below targets the nominal
-                # grid slot, but the event loop can resume LATE from it
-                # (wake-up delay); the deadline skip above runs BEFORE the
-                # sleep, so a late wake would otherwise start the next
-                # refresh unconditionally — potentially less than
-                # ``interval_seconds`` after the previous actual start.
-                # Re-derive the earliest permitted start from the real
-                # clock immediately before starting: a wake that arrives
-                # before the floor is HELD until the floor (the slot fires
-                # late, never early, never as a catch-up burst).
+                # grid slot, but the event loop can resume LATE or — because
+                # asyncio.sleep is implemented with the event loop's
+                # delayed-callback mechanism, whose callbacks may execute up
+                # to one monotonic-clock resolution early — slightly EARLY
+                # from it. A single sleep therefore proves nothing about the
+                # clock: after EVERY sleep the monotonic clock is RE-READ,
+                # and the loop keeps waiting for the remaining duration
+                # until the actual monotonic time is at or beyond the floor
+                # (last_start + interval_seconds). Only then is the next
+                # actual start recorded and the refresh begun — an early
+                # timer wake can never shorten the spacing.
                 if last_start is not None:
                     earliest = last_start + interval_seconds
-                    now = time.monotonic()
-                    if now < earliest:
-                        await asyncio.sleep(earliest - now)
+                    while time.monotonic() < earliest:
+                        await asyncio.sleep(earliest - time.monotonic())
                 last_start = time.monotonic()  # ACTUAL start of this refresh
                 try:
                     tokens = list(graph.tokens)

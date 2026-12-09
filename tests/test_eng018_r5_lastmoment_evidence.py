@@ -160,13 +160,17 @@ class TestLastMomentEvidenceValidity(unittest.TestCase, _ExecutorHarness):
 def _drive_scheduler(durations, interval=45.0, steps=24, wake_delays=None):
     """Drive the real refresh loop on a fake monotonic clock.
 
-    ``wake_delays`` (R6): one entry per POSITIVE sleep request — the fake
-    clock advances by (requested + delay) for that sleep, simulating an
-    event loop that resumes late from ``asyncio.sleep``. Delays are
-    consumed in request order across ALL positive sleeps (the scheduler's
-    grid sleep and the R6 actual-start hold); ``asyncio.sleep(0)`` yields
-    from the native fetch consume nothing. With ``None`` the clock advances
-    by exactly the requested amount (R5 behaviour).
+    ``wake_delays`` (R6 + R7): one entry per POSITIVE sleep request — the
+    fake clock advances by (requested + delay) for that sleep, simulating
+    an event loop that resumes late (delay > 0) or, for a NEGATIVE entry,
+    slightly EARLY from ``asyncio.sleep`` (the event loop's delayed-callback
+    mechanism may execute timers up to one monotonic-clock resolution
+    early). The advance is clamped at 0 so the fake clock never moves
+    backward. Entries are consumed in request order across ALL positive
+    sleeps (the scheduler's grid sleep and the actual-start floor hold,
+    including its re-waits); ``asyncio.sleep(0)`` yields from the native
+    fetch consume nothing. With ``None`` the clock advances by exactly the
+    requested amount (R5 behaviour).
 
     Returns (refresh START times on the fake clock, requested sleep
     durations > 0). Zero-duration sleep entries are the native fetch's
@@ -180,7 +184,7 @@ def _drive_scheduler(durations, interval=45.0, steps=24, wake_delays=None):
     async def fake_sleep(d):
         delay = next(delay_iter, 0.0) if d > 0 else 0.0
         sleeps.append(round(d, 6))                     # REQUESTED duration
-        clock["t"] += d + delay                        # actual wake-up
+        clock["t"] += max(0.0, d + delay)              # actual wake-up (never backward)
         await real_sleep(0)
 
     o = prices.PriceOracle.__new__(prices.PriceOracle)
@@ -355,6 +359,144 @@ class TestVariableWakeupSpacing(unittest.TestCase):
             self.assertTrue(all(b > a for a, b in zip(starts, starts[1:])))  # no overlap
 
     def test_6_horizon_unchanged_and_stale_stays_unresolved_on_refresh_failure(self):
+        self.assertEqual(tvl._PRICE_EVIDENCE_MAX_AGE_SECONDS, 60.0)
+        self.assertEqual(prices._REFRESH_INTERVAL_SECONDS, 45.0)
+        now = 10 ** 9
+        o = prices.PriceOracle.__new__(prices.PriceOracle)
+        o._cache = {WETH: (3000.0, now - 61.0,
+                           {"binance": (3000.0, now - 61.0)})}
+        o._wrapped_native = WETH
+        o._pending_addrs = set()
+        o.refresh_price_sync = lambda a: False         # on-demand refresh fails
+        with patch("tvl._oracle", o), patch("tvl.time.time", return_value=now):
+            self.assertIsNone(tvl.token_price_evidence(WETH))   # stays unresolved
+        o._cache[WETH] = (3000.0, now - 59.0,
+                          {"binance": (3000.0, now - 59.0)})
+        with patch("tvl._oracle", o), patch("tvl.time.time", return_value=now):
+            ev = tvl.token_price_evidence(WETH)
+        self.assertIsNotNone(ev)
+        self.assertLess(ev["age_seconds"], 60.0)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# R7-A — floor wake recheck: asyncio.sleep may return EARLY (event-loop
+# delayed-callback timers can fire up to one monotonic-clock resolution
+# early), so the floor wait re-reads the clock after EVERY sleep
+# ══════════════════════════════════════════════════════════════════════════════
+
+class TestFloorWakeRecheck(unittest.TestCase):
+    """R7 regressions on the REAL ``start_background_refresh`` loop: the
+    fake clock injects EARLY (negative entries) as well as late wake-ups
+    per positive sleep, so no single sleep return is trusted as proof the
+    actual-start floor has been reached."""
+
+    def test_1_r6_late_wakeup_scenario_still_held_to_90_5(self):
+        """The existing R6 late-wakeup scenario is unchanged: refresh 1 at
+        0 (10s), 35s wait resuming at 45.5, refresh 2 (instant) at 45.5,
+        nominal 90 resuming at 90.1 — the refresh starts no earlier than
+        90.5."""
+        starts, sleeps = _drive_scheduler(
+            [10.0, 0.0, 0.0, 0.0, 0.0],
+            wake_delays=[0.5, 0.1, 0.0, 0.2, 0.3, 0.15], steps=30)
+        self.assertEqual(starts[1], 45.5)
+        self.assertGreaterEqual(starts[2], 90.5)
+        self.assertEqual(starts[2], 90.5)
+        diffs = [round(b - a, 6) for a, b in zip(starts, starts[1:])]
+        for d in diffs:
+            self.assertGreaterEqual(d, 45.0)
+
+    def test_2_single_early_floor_wake_waits_again(self):
+        """The floor sleep (0.4s to reach 90.5 from 90.1) wakes 0.05s
+        early by simulated monotonic-clock resolution: the loop RE-READS
+        the clock, sees 90.45 < 90.5, and waits again (a second 0.05s
+        sleep) before starting exactly at the floor."""
+        starts, sleeps = _drive_scheduler(
+            [10.0, 0.0, 0.0, 0.0, 0.0],
+            wake_delays=[0.5, 0.1, -0.05, 0.0, 0.1, 0.1], steps=30)
+        self.assertEqual(sleeps[2:4], [0.4, 0.05])     # re-wait is visible
+        self.assertEqual(starts[2], 90.5)              # never started at 90.45
+        diffs = [round(b - a, 6) for a, b in zip(starts, starts[1:])]
+        for d in diffs:
+            self.assertGreaterEqual(d, 45.0)
+
+    def test_3_consecutive_early_wakes_never_start_before_floor(self):
+        """Three consecutive early wakes (0.05s, 0.02s, 0.01s resolution)
+        each trigger another re-read and re-wait: four floor sleeps total
+        (0.4 + 0.05 + 0.02 + 0.01) and the refresh starts only when the
+        actual clock reaches 90.5 — never before the floor."""
+        starts, sleeps = _drive_scheduler(
+            [10.0, 0.0, 0.0, 0.0, 0.0],
+            wake_delays=[0.5, 0.1, -0.05, -0.02, -0.01, 0.0, 0.1, 0.1],
+            steps=40)
+        self.assertEqual(sleeps[2:6], [0.4, 0.05, 0.02, 0.01])
+        self.assertEqual(starts[2], 90.5)
+        self.assertTrue(all(s >= 90.5 for s in starts[2:]))
+        diffs = [round(b - a, 6) for a, b in zip(starts, starts[1:])]
+        for d in diffs:
+            self.assertGreaterEqual(d, 45.0)
+
+    def test_4_wake_exactly_at_floor_proceeds(self):
+        """A wake landing exactly ON the floor (90.5) proceeds with a
+        single floor sleep and no re-wait."""
+        starts, sleeps = _drive_scheduler(
+            [10.0, 0.0, 0.0, 0.0, 0.0],
+            wake_delays=[0.5, 0.1, 0.0, 0.1, 0.1], steps=30)
+        self.assertEqual(sleeps[2], 0.4)               # the only floor sleep
+        self.assertEqual(len([s for s in sleeps[2:4] if s < 44.0]), 1)
+        self.assertEqual(starts[2], 90.5)              # exactly at the floor
+
+    def test_5_wake_after_floor_proceeds_without_extra_waiting(self):
+        """A wake landing AFTER the floor (90.7) proceeds immediately —
+        no unnecessary additional sleep, spacing 45.2s ≥ cadence."""
+        starts, sleeps = _drive_scheduler(
+            [10.0, 0.0, 0.0, 0.0, 0.0],
+            wake_delays=[0.5, 0.1, 0.2, 0.1, 0.1], steps=30)
+        self.assertEqual(sleeps[2], 0.4)               # single floor sleep
+        self.assertNotIn(0.0, [round(s, 6) for s in sleeps[2:4]])
+        self.assertEqual(starts[2], 90.7)
+        diffs = [round(b - a, 6) for a, b in zip(starts, starts[1:])]
+        self.assertGreaterEqual(diffs[2], 45.0)
+
+    def test_6_overruns_still_skip_missed_slots(self):
+        """No wake distortion: the 50s refresh still skips the missed 45s
+        slot (next start 90s) and the 100s refresh still skips BOTH the
+        45s and 90s slots (next start 135s) — no catch-up bursts."""
+        starts50, sleeps50 = _drive_scheduler([50.0, 0.0, 0.0, 0.0], steps=30)
+        self.assertEqual(starts50[1], 90.0)            # slot 45 skipped
+        self.assertNotEqual(starts50[1], 50.0)
+        self.assertEqual(sleeps50[0], 40.0)
+        starts100, sleeps100 = _drive_scheduler([100.0, 0.0, 0.0, 0.0], steps=30)
+        self.assertEqual(starts100[1], 135.0)          # slots 45 AND 90 skipped
+        self.assertEqual(sleeps100[0], 35.0)
+
+    def test_7_mixed_early_late_wakeups_never_shrink_spacing(self):
+        """Fast, overrunning and instant cycles with alternating early and
+        late wake-ups — every ACTUAL start-to-start interval stays at or
+        above the configured cadence, including two floor holds."""
+        starts, _ = _drive_scheduler(
+            [10.0, 50.0, 0.0, 10.0, 0.0, 0.0],
+            wake_delays=[0.5, -0.05, 0.1, -0.03, 0.2, 0.0, -0.04, 0.3, 0.1],
+            steps=40)
+        self.assertGreaterEqual(len(starts), 6)
+        diffs = [round(b - a, 6) for a, b in zip(starts, starts[1:])]
+        for d in diffs:
+            self.assertGreaterEqual(d, 45.0)
+        self.assertEqual(diffs[0], 45.5)               # 0 → 45.5 (late wake)
+
+    def test_8_refreshes_remain_sequential_no_overlap(self):
+        """Across a mixed run: exactly one start per cycle, starts strictly
+        increasing (each refresh completes before the next begins), and no
+        back-to-back starts below the cadence."""
+        starts, _ = _drive_scheduler(
+            [10.0, 50.0, 0.0, 10.0, 0.0],
+            wake_delays=[0.5, -0.05, 0.1, 0.0, -0.03, 0.2, 0.1], steps=40)
+        self.assertGreaterEqual(len(starts), 5)
+        self.assertTrue(all(b > a for a, b in zip(starts, starts[1:])))
+        diffs = [round(b - a, 6) for a, b in zip(starts, starts[1:])]
+        for d in diffs:
+            self.assertGreaterEqual(d, 45.0)
+
+    def test_9_horizon_unchanged_and_stale_stays_unresolved_on_refresh_failure(self):
         self.assertEqual(tvl._PRICE_EVIDENCE_MAX_AGE_SECONDS, 60.0)
         self.assertEqual(prices._REFRESH_INTERVAL_SECONDS, 45.0)
         now = 10 ** 9

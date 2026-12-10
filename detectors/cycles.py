@@ -251,7 +251,13 @@ class CycleDetector(BaseDetector):
             else:
                 log.debug(f"Simulating cycle {raw_cycle.pools[0][:10]}")
                 ad_tuple, token_profit_raw, via_contract = self.simulate_cycle(raw_cycle, raw_cycle.amount_in_wei)
-                log.debug(f"Cycle {raw_cycle.pools[0][:10]}...: simulation fallback with profit {token_profit_raw}")
+                # DSS-WO-ENG-019 §C: via_contract=True with a None ad_tuple is
+                # the definitive contract `no arb` answer — the Python fallback
+                # did NOT run, and the debug log must not claim it did.
+                if via_contract and ad_tuple is None:
+                    log.debug(f"Cycle {raw_cycle.pools[0][:10]}...: contract simulation definitive no-arb (no Python fallback)")
+                else:
+                    log.debug(f"Cycle {raw_cycle.pools[0][:10]}...: simulation fallback with profit {token_profit_raw}")
 
             if token_profit_raw is None or token_profit_raw <= 0:
                 continue

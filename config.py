@@ -971,8 +971,15 @@ MEMPOOL_MAX_INFLIGHT_FETCHES = int(os.getenv("MEMPOOL_MAX_INFLIGHT_FETCHES", "10
 # MI-106-R1: explicit pending-subscription method override for the EFFECTIVE
 # websocket endpoint. "auto" (default) derives the method from the endpoint's
 # provider; any other value must be one of
-# mempool.providers.VALID_SUBSCRIPTION_METHODS and is used verbatim for that
-# endpoint (invalid values fail closed at watcher construction).
+# mempool.providers.VALID_SUBSCRIPTION_METHODS (invalid values fail closed at
+# watcher construction). DSS-WO-ENG-019-R2 §A: selection is HOST-BOUND — an
+# override can never bypass host/chain detection. The Alchemy-specific method
+# is sent only to Alchemy hosts on the documented supported-chain set; an
+# alchemy_pendingTransactions override on a non-Alchemy host (dRPC included)
+# or an unsupported chain resolves to the standard method (the downgrade is
+# recorded in the watcher's subscription decision diagnostics, never silently
+# sent as Alchemy); a newPendingTransactions override remains standard on any
+# host.
 MEMPOOL_PENDING_SUBSCRIPTION = os.getenv("MEMPOOL_PENDING_SUBSCRIPTION", "auto")
 
 # Price oracle settings

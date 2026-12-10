@@ -140,7 +140,12 @@ class MempoolWatcher:
         self._keepalive_id      = None          # id of the in-flight keepalive request
         # MI-106-R1 WS-A: explicit pending-subscription override for the
         # EFFECTIVE endpoint ("auto" → provider-aware selection). Fail closed
-        # on an unknown method name — never guess on the wire.
+        # on an unknown method name — never guess on the wire. DSS-WO-ENG-019-R2
+        # §A: a KNOWN but host-INCOMPATIBLE override (alchemy_pendingTransactions
+        # on a non-Alchemy host or unsupported chain) is not a construction
+        # error — subscription_for()/build_subscription_params() resolve it to
+        # the standard method and record the downgrade in the subscription
+        # decision diagnostics; the incompatible method is never sent.
         if pending_subscription != "auto" and pending_subscription not in VALID_SUBSCRIPTION_METHODS:
             raise ValueError(
                 f"pending_subscription={pending_subscription!r} is not a valid method "

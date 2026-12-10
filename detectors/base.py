@@ -26,6 +26,107 @@ log = get_logger("base")
 
 ARB_EXEC_ADDRESS = get_chain().arb_exec_address
 
+
+# ══════════════════════════════════════════════════════════════════════════════
+# DSS-WO-ENG-019 §C — definitive `no arb` contract revert
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Solidity's Error(string) selector — the canonical revert-reason encoding.
+_ERROR_STRING_SELECTOR = "0x08c379a0"
+# The exact revert reason the ArbExec contract emits when a cycle yields
+# nothing. Only THIS exact reason (or its Error(string) encoding) is
+# recognized — never a substring, never any other revert.
+NO_ARB_REVERT_REASON = "no arb"
+
+
+class NoArbRevert(Exception):
+    """The contract simulation definitively reverted with `no arb`.
+
+    Not a generic contract/RPC failure: the contract itself determined the
+    cycle yields nothing, so the caller returns the no-profit result WITHOUT
+    falling back to Python simulation (DSS-WO-ENG-019 §C). Every other
+    revert reason keeps the existing fallback behavior."""
+
+
+def _message_reason(text: str) -> str | None:
+    """The revert reason carried by a Web3/RPC exception message, with the
+    standard revert prefixes stripped — or None when nothing remains."""
+    t = text.strip().lower()
+    for prefix in (
+        "execution reverted:",
+        "vm exception while processing transaction: revert",
+        "vm exception while processing transaction: reverted",
+        "revert:",
+        "reverted:",
+        "revert",
+    ):
+        if t.startswith(prefix):
+            t = t[len(prefix):].strip()
+            break
+    return t or None
+
+
+def _decode_error_string_payload(text: str) -> str | None:
+    """Decode the ABI-encoded string inside an ``Error(string)`` revert-data
+    payload (selector 0x08c379a0 + offset word + length word + data word(s)).
+    ``text`` must start at the selector; any non-hex suffix terminates the
+    payload. Returns None when the payload is not a decodable Error(string)."""
+    try:
+        low = text.strip().lower()
+        if not low.startswith(_ERROR_STRING_SELECTOR):
+            return None
+        hex_chars = []
+        for ch in low[len(_ERROR_STRING_SELECTOR):]:
+            if ch in "0123456789abcdef":
+                hex_chars.append(ch)
+            else:
+                break
+        body = bytes.fromhex("".join(hex_chars)) if hex_chars else b""
+        if len(body) < 64:
+            return None
+        offset = int.from_bytes(body[:32], "big")
+        if offset + 32 > len(body):
+            return None
+        length = int.from_bytes(body[offset:offset + 32], "big")
+        if length <= 0 or offset + 32 + length > len(body):
+            return None
+        return body[offset + 32:offset + 32 + length].decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+def _is_no_arb_revert(exc: BaseException) -> bool:
+    """Recognize the definitive `no arb` revert (DSS-WO-ENG-019 §C).
+
+    Matches, on the EXACT reason only (case-insensitive):
+    * the observed Web3/RPC exception message form, e.g.
+      ``execution reverted: no arb`` (prefixes stripped, exact equality —
+      ``no arbitrary …`` or any other reason is NOT classified as no arb);
+    * the encoded ``Error(string)`` revert data (selector ``0x08c379a0`` with
+      the ABI-encoded string ``no arb``), whether carried on the exception's
+      ``data`` attribute (web3 ``ContractLogicError``) or embedded in the
+      message text by the RPC.
+
+    Any other revert reason or RPC error returns False and keeps the existing
+    fallback behavior."""
+    candidates = [str(exc)]
+    data = getattr(exc, "data", None)
+    if isinstance(data, str):
+        candidates.append(data)
+    elif isinstance(data, dict):
+        candidates.extend(str(v) for v in data.values() if isinstance(v, str))
+    for t in candidates:
+        if not t:
+            continue
+        low = t.lower()
+        sel = low.find(_ERROR_STRING_SELECTOR)
+        if sel != -1 and _decode_error_string_payload(low[sel:]) == NO_ARB_REVERT_REASON:
+            return True
+        reason = _message_reason(low)
+        if reason == NO_ARB_REVERT_REASON:
+            return True
+    return False
+
 class BaseDetector(ABC):
     """Base class for all opportunity detectors."""
     
@@ -101,6 +202,12 @@ class BaseDetector(ABC):
         ad_tuple: sorted ArbData from yieldOut() — None for 3+ pools or fallback
         profit_raw: profit in token base units
         via_contract: True if contract simulation was used
+
+        DSS-WO-ENG-019 §C: a definitive `no arb` contract revert is the
+        contract's own negative simulation answer — it returns the existing
+        no-profit result ``(None, 0, True)`` WITHOUT invoking the Python
+        fallback simulation (``via_contract`` stays True because the
+        contract, not the fallback, produced the answer).
         """
         # The current ArbExec contract supports its V2/V3 route encoding.
         # Non-Uniswap curves (Curve, SyncSwap, etc.) are quote-supported but are
@@ -113,7 +220,12 @@ class BaseDetector(ABC):
         execution_supported = execution_capability(protocols)[0]
         # 2-pool: use yieldOut(amountIn=0) — auto-calculates optimal on-chain
         if self._arb_exec and execution_supported:
-            ad, profit = self._simulate_via_contract(cycle, 0)
+            try:
+                ad, profit = self._simulate_via_contract(cycle, 0)
+            except NoArbRevert:
+                # definitive negative simulation result from the contract —
+                # no fallback simulation, no catch-up slippage math
+                return None, 0, True
             if ad is not None and profit > 0:
                 return ad, profit, True
     
@@ -132,7 +244,10 @@ class BaseDetector(ABC):
         """
         Call ArbExec.yieldOut() via eth_call.
         Returns (ad_tuple, profit_wei) where ad_tuple is the full sorted ArbData.
-        Returns (None, 0) on failure.
+        Returns (None, 0) on failure — EXCEPT a definitive `no arb` revert
+        (DSS-WO-ENG-019 §C), which raises ``NoArbRevert`` so simulate_cycle()
+        can return the no-profit result without Python fallback; any other
+        revert reason or RPC error keeps the (None, 0) fallback behavior.
         """
         try:
             arb_data = (
@@ -147,7 +262,11 @@ class BaseDetector(ABC):
             ad, profit = self._arb_exec.functions.yieldOut(arb_data).call()
             return ad, profit
         except Exception as e:
-            # print((f"Contract simulation error: {e}"))
+            # DSS-WO-ENG-019 §C: propagate ONLY the exact `no arb` revert —
+            # never classify other reverts or RPC errors as no arb.
+            if _is_no_arb_revert(e):
+                log.debug(f"Contract simulation definitive no-arb revert: {e}")
+                raise NoArbRevert(str(e)) from e
             log.debug(f"Contract simulation error: {e}")
             return None, 0
     

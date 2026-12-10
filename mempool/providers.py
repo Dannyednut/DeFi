@@ -28,9 +28,15 @@ Provider decision table (sources recorded in the delivery report):
 │                    │                             │ accounting)                                  │
 │ unknown            │ newPendingTransactions      │ deliberately selected standard method; NO    │
 │                    │                             │ provider-specific method sent speculatively  │
-│ explicit override  │ MEMPOOL_PENDING_SUBSCRIPTION│ used verbatim for that endpoint; only the    │
-│                    │                             │ two permitted methods are accepted — an      │
-│                    │                             │ obsolete or unknown value fails closed       │
+│ explicit override  │ MEMPOOL_PENDING_SUBSCRIPTION│ HOST-BOUND (DSS-WO-ENG-019-R2 §A): an        │
+│                    │                             │ override can never bypass host/chain         │
+│                    │                             │ detection — an Alchemy override on a         │
+│                    │                             │ non-Alchemy host or unsupported chain        │
+│                    │                             │ resolves to the STANDARD method (recorded in │
+│                    │                             │ the decision diagnostics, never silently     │
+│                    │                             │ sent); only the two permitted methods are    │
+│                    │                             │ accepted — an obsolete or unknown value      │
+│                    │                             │ fails closed                                 │
 └────────────────────┴─────────────────────────────┴──────────────────────────────────────────────┘
 
 DSS-WO-ENG-019 §A: only two pending-subscription methods are permitted —
@@ -132,13 +138,33 @@ def subscription_for(
     recognizable provider the standard method is returned — a deliberate
     selection, never a speculative provider-specific one. ``override`` (the
     MEMPOOL_PENDING_SUBSCRIPTION setting) selects the method for that endpoint
-    explicitly; it must be a known method name."""
+    explicitly; it must be a known method name.
+
+    DSS-WO-ENG-019-R2 §A — selection is HOST-BOUND: an override can never
+    bypass host/chain detection. The Alchemy-specific method is sent ONLY to
+    Alchemy hosts on the documented supported-chain set (with the filtered
+    subscription preferred); an Alchemy override on a non-Alchemy host
+    (including dRPC and unknown providers) or an unsupported chain resolves
+    to the STANDARD method — the incompatible method is never silently sent,
+    and the downgrade is made visible in the caller's diagnostics (see
+    ``build_subscription_params``' decision record). A standard-method
+    override remains standard on any host. Invalid and obsolete method values
+    still fail closed."""
     if override and override != "auto":
         if override not in VALID_SUBSCRIPTION_METHODS:
             raise ValueError(
                 f"MEMPOOL_PENDING_SUBSCRIPTION={override!r} is not a valid pending "
                 f"subscription method {sorted(VALID_SUBSCRIPTION_METHODS)}"
             )
+        if override == ALCHEMY_PENDING_SUBSCRIPTION and not (
+            prefer_filtered
+            and provider_for_url(url) == "alchemy"
+            and int(chain_id) in ALCHEMY_FILTERED_PENDING_CHAINS
+        ):
+            # R2 §A: an incompatible Alchemy override is never sent — the
+            # Alchemy method stays restricted to Alchemy hosts on the
+            # documented supported-chain set; resolve to the standard method.
+            return STANDARD_PENDING_SUBSCRIPTION
         return override
     provider = provider_for_url(url)
     if prefer_filtered and provider == "alchemy" and int(chain_id) in ALCHEMY_FILTERED_PENDING_CHAINS:
@@ -186,12 +212,28 @@ def build_subscription_params(
         "filter_attached": filter_obj is not None,
         "filter_addresses": len(filter_obj["toAddress"]) if filter_obj else 0,
         "override_used": bool(override and override != "auto"),
+        # R2 §A: an explicit Alchemy override that the host/chain detection
+        # does not permit is downgraded to the standard method — the
+        # incompatible method is never silently sent, and the downgrade is
+        # recorded here (watcher logs and status() carry this record).
+        "override_downgraded_to_standard": bool(
+            override
+            and override != "auto"
+            and override == ALCHEMY_PENDING_SUBSCRIPTION
+            and subscription == STANDARD_PENDING_SUBSCRIPTION
+        ),
         "reason": (
             "explicit MEMPOOL_PENDING_SUBSCRIPTION override"
             if override and override != "auto"
             else f"provider={provider} chain={chain_id} documented-support decision"
         ),
     }
+    if decision["override_downgraded_to_standard"]:
+        decision["reason"] = (
+            f"explicit alchemy_pendingTransactions override is incompatible with "
+            f"provider={provider} chain={chain_id} (documented supported set only) "
+            f"— resolved to the standard method, never sent as Alchemy"
+        )
     return subscription, params, decision
 
 

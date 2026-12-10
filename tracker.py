@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from log import get_logger
-from logger import Opportunity, OppLogger, OppType, ValidationStage
+from logger import Opportunity, OppLogger, OppType
 from executor.executor import ExecutionResult
 
 log = get_logger("tracker")
@@ -90,6 +90,12 @@ class _ActiveOpp:
     last_seen_time: float
     peak_profit_usd: float
     update_count: int = 0
+    # DSS-WO-ENG-019-R2 §C: minimal provenance for the CLOSED ``peak=``
+    # display — the profit label of the observation that SET the peak value
+    # (the historical maximum), refreshed only when the peak value is
+    # replaced. ``active.opp`` is the LATEST observation and is NOT
+    # interchangeable with the peak. No profit-history subsystem.
+    peak_profit_label: str = "unquoted"
 
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -166,15 +172,15 @@ class OpportunityTracker:
                         last_seen_block=block_number,
                         last_seen_time=now,
                         peak_profit_usd=opp.net_profit_usd,
+                        peak_profit_label=_profit_label(opp),
                     )
                     self._active[fp] = active
     
                     opp_type_str = opp.opp_type.value if hasattr(opp.opp_type, "value") else str(opp.opp_type)
-                    # DSS-WO-ENG-019 §B: distinguish an UNQUOTED profit (no
-                    # trustworthy quote/economics exists — the zero is the
-                    # dataclass default, not a calculated value) from an
-                    # actual calculated zero, and surface the discovery
-                    # context (spread + validation stage).
+                    # DSS-WO-ENG-019-R2 §B: the profit label comes from
+                    # ACTUAL economics evidence (numeric only when the
+                    # canonical economics are resolved), with the discovery
+                    # context (spread + validation stage) alongside.
                     profit_disp, stage_str = _profit_display(opp)
                     spread_part = _spread_part(opp)
                     log.research(
@@ -213,7 +219,12 @@ class OpportunityTracker:
                     active.last_seen_block = block_number
                     active.last_seen_time = now
                     active.update_count += 1
-                    active.peak_profit_usd = max(active.peak_profit_usd, opp.net_profit_usd)
+                    # R2 §C: the provenance label follows the observation that
+                    # SET the peak — only replaced when the peak value itself
+                    # is replaced (a tie keeps the existing provenance).
+                    if opp.net_profit_usd > active.peak_profit_usd:
+                        active.peak_profit_usd = opp.net_profit_usd
+                        active.peak_profit_label = _profit_label(opp)
                     active.opp = opp
             
             # Handle CLOSED (disappeared) or STALE (TTL expired) opportunities
@@ -294,13 +305,16 @@ class OpportunityTracker:
                     metadata["outcome"] = "EXPIRED"
     
                 outcome_label = "FILLED" if is_filled else "EXPIRED"
-                # DSS-WO-ENG-019 §B: same unquoted/calculated distinction on
-                # the lifecycle peak display (the peak of an unquoted
-                # candidate is the default zero, not a calculated value).
+                # DSS-WO-ENG-019-R2 §C: the peak display shows the HISTORICAL
+                # maximum (active.peak_profit_usd) with its own provenance
+                # label — not the latest observation's profit
+                # (active.opp.net_profit_usd), which R1 had mistakenly
+                # substituted. The unquoted/resolved distinction is preserved
+                # for that peak via the recorded label.
                 log.info(
                     f"CLOSED [{opp_type_str}] fp={fp} outcome={outcome_label} "
                     f"lived={duration_blocks}blk/{duration_seconds:.1f}s "
-                    f"peak={_profit_display(active.opp)[0]}"
+                    f"peak={active.peak_profit_label}"
                 )
     
                 evt = LifecycleEvent(
@@ -491,34 +505,48 @@ class _LifetimeStats:
 # FINGERPRINTING
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def _profit_display(opp: Opportunity) -> tuple[str, str]:
-    """Return (profit display, validation status) for a tracker log line.
+def _profit_label(opp: Opportunity) -> str:
+    """The profit display label for a tracker log line, from ACTUAL
+    economics evidence (DSS-WO-ENG-019-R2 §B).
 
-    DSS-WO-ENG-019 §B: ``net_profit_usd`` defaults to zero on the
-    Opportunity dataclass, and discovery-only candidates (e.g.
-    CrossProtocolDetector spread observations) carry no exact
-    trade-size/USD-profit quote at discovery — so formatting their zero as
-    ``$0.0000`` claims a calculated profit that was never calculated. The
-    canonicalized candidate metadata records the validation stage
-    (``validation_status``, default ``discovered``): a candidate still at
-    DISCOVERED has NO trustworthy quote/economics and is logged as
-    ``profit=unquoted``; any later stage (quote validation, shadow /
-    execution / adversarial simulation, execution-ready) — or a rejected
-    one — has been through actual economics, so the numeric USD value is
-    retained, including a genuine calculated ``$0.0000``. Candidates that
-    skip canonicalization fall back to the explicit economics flags in
-    metadata. No USD profit is ever derived from the spread alone. The
-    distinction is display-only: lifecycle records keep the numeric
-    ``net_profit_usd`` fields (existing schema, data compatibility)."""
+    ``net_profit_usd`` defaults to zero on the Opportunity dataclass, so a
+    zero is NOT evidence of a calculated profit. The evidence hierarchy,
+    straight from the existing pipeline fields:
+
+    * ``economics_status == "resolved"`` — set ONLY by the canonical
+      economics layer on a successful calculation that also wrote the
+      calculated USD ``net_profit_usd`` → the numeric display, including a
+      genuine calculated ``$0.0000`` and negative values.
+    * ``quote_returned`` — the validation layer recorded an actual returned
+      quote, but the canonical USD economics were not resolved →
+      ``quote-only`` (a quote exists; no calculated USD profit is claimed).
+    * ``execution_simulated`` / ``validation_performed`` — validation or
+      simulation evidence exists but no quote returned and economics are
+      unresolved → ``unresolved``.
+    * anything else (discovery-only candidates, pre-check rejections where
+      ``validation_performed=False`` and no quote was obtained) →
+      ``unquoted``.
+
+    A ``rejected`` validation status alone is NOT economics evidence: a
+    pre-check rejection never performed validation and never obtained a
+    quote, so its default-zero profit is unquoted, never ``$0.0000``. No USD
+    profit is ever derived from the spread alone. Display-only: lifecycle
+    records keep the numeric ``net_profit_usd`` fields (existing schema)."""
     meta = opp.metadata or {}
-    stage = meta.get("validation_status")
-    if stage is None:
-        quoted = bool(meta.get("execution_simulated") or meta.get("execution_ready"))
-        stage_str = str(stage) if stage else "unknown"
-    else:
-        stage_str = str(stage)
-        quoted = stage_str != ValidationStage.DISCOVERED.value
-    return (f"${opp.net_profit_usd:.4f}" if quoted else "unquoted"), stage_str
+    if meta.get("economics_status") == "resolved":
+        return f"${opp.net_profit_usd:.4f}"
+    if meta.get("quote_returned"):
+        return "quote-only"
+    if meta.get("execution_simulated") or meta.get("validation_performed"):
+        return "unresolved"
+    return "unquoted"
+
+
+def _profit_display(opp: Opportunity) -> tuple[str, str]:
+    """(profit label, validation status) pair for the OPENED log line — see
+    ``_profit_label`` for the economics-evidence rules (R2 §B)."""
+    stage = (opp.metadata or {}).get("validation_status")
+    return _profit_label(opp), (str(stage) if stage else "unknown")
 
 
 def _spread_part(opp: Opportunity) -> str:

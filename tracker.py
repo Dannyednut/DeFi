@@ -90,12 +90,17 @@ class _ActiveOpp:
     last_seen_time: float
     peak_profit_usd: float
     update_count: int = 0
-    # DSS-WO-ENG-019-R2 §C: minimal provenance for the CLOSED ``peak=``
+    # DSS-WO-ENG-019-R2 §C + R3 §A: minimal provenance for the CLOSED ``peak=``
     # display — the profit label of the observation that SET the peak value
     # (the historical maximum), refreshed only when the peak value is
-    # replaced. ``active.opp`` is the LATEST observation and is NOT
+    # replaced. ``peak_resolved`` records whether that value came from a
+    # RESOLVED canonical-economics observation: only resolved observations
+    # qualify as numeric USD peaks; the default ``0.0`` on an unquoted or
+    # unresolved candidate is a placeholder, never a genuine economic
+    # observation. ``active.opp`` is the LATEST observation and is NOT
     # interchangeable with the peak. No profit-history subsystem.
     peak_profit_label: str = "unquoted"
+    peak_resolved: bool = False
 
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -173,6 +178,7 @@ class OpportunityTracker:
                         last_seen_time=now,
                         peak_profit_usd=opp.net_profit_usd,
                         peak_profit_label=_profit_label(opp),
+                        peak_resolved=_economics_resolved(opp),
                     )
                     self._active[fp] = active
     
@@ -219,12 +225,26 @@ class OpportunityTracker:
                     active.last_seen_block = block_number
                     active.last_seen_time = now
                     active.update_count += 1
-                    # R2 §C: the provenance label follows the observation that
-                    # SET the peak — only replaced when the peak value itself
-                    # is replaced (a tie keeps the existing provenance).
-                    if opp.net_profit_usd > active.peak_profit_usd:
-                        active.peak_profit_usd = opp.net_profit_usd
-                        active.peak_profit_label = _profit_label(opp)
+                    # DSS-WO-ENG-019-R3 §A: evidence-aware peak selection —
+                    # only an observation whose canonical economics are
+                    # RESOLVED qualifies as a numeric USD peak candidate; the
+                    # dataclass-default 0.0 on an unquoted/quote-only/
+                    # unresolved candidate is a placeholder, never a genuine
+                    # economic observation. The first resolved observation
+                    # establishes the numeric peak (including a zero or
+                    # negative value, superseding any placeholder); once a
+                    # resolved peak exists, only a strictly greater RESOLVED
+                    # net profit may replace it. Non-resolved observations
+                    # never displace an established resolved peak merely
+                    # because their placeholder value compares greater.
+                    if _economics_resolved(opp):
+                        if not active.peak_resolved:
+                            active.peak_profit_usd = opp.net_profit_usd
+                            active.peak_profit_label = _profit_label(opp)
+                            active.peak_resolved = True
+                        elif opp.net_profit_usd > active.peak_profit_usd:
+                            active.peak_profit_usd = opp.net_profit_usd
+                            active.peak_profit_label = _profit_label(opp)
                     active.opp = opp
             
             # Handle CLOSED (disappeared) or STALE (TTL expired) opportunities
@@ -504,6 +524,14 @@ class _LifetimeStats:
 # ═══════════════════════════════════════════════════════════════════════════════
 # FINGERPRINTING
 # ═══════════════════════════════════════════════════════════════════════════════
+
+def _economics_resolved(opp: Opportunity) -> bool:
+    """True when the canonical economics layer actually resolved this
+    candidate's USD economics (DSS-WO-ENG-019-R3 §A): only such observations
+    qualify as numeric USD peak candidates — the default ``net_profit_usd``
+    on every other candidate is a dataclass placeholder, not an observation."""
+    return bool((opp.metadata or {}).get("economics_status") == "resolved")
+
 
 def _profit_label(opp: Opportunity) -> str:
     """The profit display label for a tracker log line, from ACTUAL

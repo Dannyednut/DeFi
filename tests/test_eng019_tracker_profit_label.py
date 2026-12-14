@@ -210,13 +210,16 @@ def test_8_closed_peak_reports_the_historical_maximum_not_the_latest():
     observation's $5.0000."""
     t = _tracker()
     fp = None
-    with patch("tracker.log") as log_mock:
+    events = []
+    with patch("tracker.log") as log_mock, \
+         patch.object(t, "_write_lifecycle", side_effect=events.append):
         t.process_block(101, [_cross_candidate(
             net_profit_usd=12.5,
             metadata={"economics_status": "resolved"})], filled_pools={})
         fp = next(iter(t._active))
         assert t._active[fp].peak_profit_usd == 12.5
         assert t._active[fp].peak_profit_label == "$12.5000"
+        assert t._active[fp].peak_resolved is True
 
         t.process_block(102, [_cross_candidate(
             net_profit_usd=5.0,
@@ -229,6 +232,9 @@ def test_8_closed_peak_reports_the_historical_maximum_not_the_latest():
     closed = _closed_lines(log_mock)
     assert "peak=$12.5000" in closed
     assert "$5.0000" not in closed                     # R1 regression: latest ≠ peak
+    close_evt = events[-1]
+    assert close_evt.status == "CLOSED"
+    assert close_evt.peak_profit_usd == 12.5           # numeric lifecycle peak field
 
 
 def test_9_peak_provenance_follows_the_observation_that_sets_the_peak():
@@ -302,3 +308,135 @@ def test_10_non_ready_candidates_stay_trackable_with_lifecycle_intact():
     meta = t.last_close_metadata
     assert meta["outcome"] == "FILLED_BY_COMPETITOR"
     assert meta["overlap_matched_pool"] == P1
+
+
+# ── R3 §A/§B: evidence-aware peak selection ──────────────────────────────────
+
+def test_11_r3_unquoted_placeholder_then_resolved_negative_establishes_peak():
+    """R3 §A.2: an unquoted default 0.0 at opening is a PLACEHOLDER, not an
+    economic observation. The first resolved observation (-1.25, a NEGATIVE
+    value) must establish the numeric peak, superseding the placeholder —
+    the R2 value-only comparison would have kept 0.0."""
+    t = _tracker()
+    events = []
+    with patch("tracker.log") as log_mock, \
+         patch.object(t, "_write_lifecycle", side_effect=events.append):
+        t.process_block(101, [_cross_candidate()], filled_pools={})
+        fp = next(iter(t._active))
+        assert t._active[fp].peak_resolved is False
+        assert t._active[fp].peak_profit_label == "unquoted"
+
+        t.process_block(102, [_cross_candidate(
+            net_profit_usd=-1.25,
+            metadata={"economics_status": "resolved",
+                      "economics_profitable": False})], filled_pools={})
+        assert t._active[fp].peak_resolved is True
+        assert t._active[fp].peak_profit_usd == -1.25
+        assert t._active[fp].peak_profit_label == "$-1.2500"
+
+        t.process_block(103, [], filled_pools={P1: "0x" + "ff" * 32})
+        assert fp not in t._active
+        closed = _closed_lines(log_mock)
+        assert "peak=$-1.2500" in closed
+        assert "peak=unquoted" not in closed
+
+    close_evt = events[-1]
+    assert close_evt.status == "CLOSED"
+    assert close_evt.peak_profit_usd == -1.25          # numeric lifecycle peak field
+
+
+def test_12_r3_resolved_negative_peak_not_displaced_by_unquoted_placeholder():
+    """R3 §A.4: a resolved -1.25 peak at opening must survive a later
+    unquoted observation whose PLACEHOLDER default 0.0 compares greater."""
+    t = _tracker()
+    events = []
+    with patch("tracker.log") as log_mock, \
+         patch.object(t, "_write_lifecycle", side_effect=events.append):
+        t.process_block(101, [_cross_candidate(
+            net_profit_usd=-1.25,
+            metadata={"economics_status": "resolved",
+                      "economics_profitable": False})], filled_pools={})
+        fp = next(iter(t._active))
+        assert t._active[fp].peak_profit_usd == -1.25
+        assert t._active[fp].peak_resolved is True
+
+        # unquoted default 0.0 — placeholder > resolved peak; must NOT replace
+        t.process_block(102, [_cross_candidate()], filled_pools={})
+        assert t._active[fp].peak_profit_usd == -1.25
+        assert t._active[fp].peak_profit_label == "$-1.2500"
+        assert t._active[fp].peak_resolved is True
+
+        t.process_block(103, [], filled_pools={P1: "0x" + "ff" * 32})
+        assert fp not in t._active
+        closed = _closed_lines(log_mock)
+        assert "peak=$-1.2500" in closed
+        assert "peak=unquoted" not in closed
+
+    close_evt = events[-1]
+    assert close_evt.status == "CLOSED"
+    assert close_evt.peak_profit_usd == -1.25          # numeric lifecycle peak field
+
+
+def test_13_r3_unquoted_placeholder_then_genuine_resolved_zero():
+    """R3 §A.2: a genuine resolved 0.0 establishes the numeric peak over the
+    unquoted placeholder — a calculated zero is a real observation."""
+    t = _tracker()
+    events = []
+    with patch("tracker.log") as log_mock, \
+         patch.object(t, "_write_lifecycle", side_effect=events.append):
+        t.process_block(101, [_cross_candidate()], filled_pools={})
+        fp = next(iter(t._active))
+        assert t._active[fp].peak_resolved is False
+
+        t.process_block(102, [_cross_candidate(
+            net_profit_usd=0.0,
+            metadata={"economics_status": "resolved"})], filled_pools={})
+        assert t._active[fp].peak_resolved is True
+        assert t._active[fp].peak_profit_usd == 0.0
+        assert t._active[fp].peak_profit_label == "$0.0000"
+
+        t.process_block(103, [], filled_pools={P1: "0x" + "ff" * 32})
+        assert fp not in t._active
+        closed = _closed_lines(log_mock)
+        assert "peak=$0.0000" in closed
+        assert "peak=unquoted" not in closed
+
+    close_evt = events[-1]
+    assert close_evt.status == "CLOSED"
+    assert close_evt.peak_profit_usd == 0.0            # numeric lifecycle peak field
+
+
+def test_14_r3_no_resolved_economics_throughout_lifetime_stays_nonnumeric():
+    """R3 §A.5: with no resolved economics during the whole lifetime
+    (unquoted open, quote-only later), CLOSED retains a NONNUMERIC peak
+    label and the numeric lifecycle field keeps the placeholder — no
+    numeric USD peak is claimed."""
+    t = _tracker()
+    events = []
+    with patch("tracker.log") as log_mock, \
+         patch.object(t, "_write_lifecycle", side_effect=events.append):
+        t.process_block(101, [_cross_candidate()], filled_pools={})
+        fp = next(iter(t._active))
+        assert t._active[fp].peak_resolved is False
+
+        # quote-only observation: a quote exists, USD economics unresolved —
+        # still not a numeric peak candidate
+        t.process_block(102, [_cross_candidate(metadata={
+            "validation_status": "quote_validated",
+            "validation_performed": True,
+            "quote_returned": True,
+            "economics_status": "unresolved",
+        })], filled_pools={})
+        assert t._active[fp].peak_resolved is False
+        assert t._active[fp].peak_profit_label == "unquoted"
+
+        t.process_block(103, [], filled_pools={P1: "0x" + "ff" * 32})
+        assert fp not in t._active
+        closed = _closed_lines(log_mock)
+        assert "peak=unquoted" in closed
+        assert "$0.0000" not in closed
+        assert "peak=$" not in closed
+
+    close_evt = events[-1]
+    assert close_evt.status == "CLOSED"
+    assert close_evt.peak_profit_usd == 0.0            # placeholder, schema unchanged

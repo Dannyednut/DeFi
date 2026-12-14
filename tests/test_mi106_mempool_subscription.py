@@ -506,23 +506,27 @@ def test_filter_truncation_at_documented_limit_is_recorded():
 def test_provider_decision_table():
     # MI-106-R1: the method follows the EFFECTIVE endpoint's provider, not the
     # chain id alone. The repository's default Ethereum endpoint is dRPC.
+    # DSS-WO-ENG-019 §A: dRPC identification remains available for
+    # diagnostics/status, but provider identification never selects a
+    # dRPC-specific subscription — every non-Alchemy endpoint uses the
+    # STANDARD hash-notification method.
     import config as cfg
     from mempool.providers import (
         provider_for_url, subscription_for, build_subscription_params,
-        ALCHEMY_PENDING_SUBSCRIPTION, DRPC_PENDING_SUBSCRIPTION,
-        STANDARD_PENDING_SUBSCRIPTION,
+        ALCHEMY_PENDING_SUBSCRIPTION, STANDARD_PENDING_SUBSCRIPTION,
     )
 
     assert cfg.get_ws_url(1) == "wss://ethereum.drpc.org"
     assert provider_for_url(cfg.RPC_WS) == "drpc"
 
-    # dRPC default Ethereum endpoint: never a provider-specific Alchemy method
+    # dRPC default Ethereum endpoint: STANDARD method, no filter object, and
+    # never a provider-specific Alchemy method
     method, params, decision = build_subscription_params(
         1, {ROUTER}, url=cfg.RPC_WS)
-    assert method == DRPC_PENDING_SUBSCRIPTION
+    assert method == STANDARD_PENDING_SUBSCRIPTION
     assert method != ALCHEMY_PENDING_SUBSCRIPTION
-    assert params == [DRPC_PENDING_SUBSCRIPTION]     # NO speculative filter object
-    assert decision["provider"] == "drpc"
+    assert params == [STANDARD_PENDING_SUBSCRIPTION]  # NO speculative filter object
+    assert decision["provider"] == "drpc"             # diagnostics only
     assert decision["filter_attached"] is False
 
     # Alchemy endpoint on a documented chain: filtered subscription + filter
@@ -557,19 +561,23 @@ def test_provider_decision_table():
 
 def test_explicit_endpoint_override_selects_the_method():
     from mempool.providers import build_subscription_params, VALID_SUBSCRIPTION_METHODS
-    # operator override wins over provider detection for that endpoint
-    method, params, decision = build_subscription_params(
-        1, {ROUTER}, url="wss://ethereum.drpc.org",
-        override="alchemy_pendingTransactions")
-    assert method == "alchemy_pendingTransactions"
-    assert params[1] == {"toAddress": [ROUTER], "hashesOnly": False}
-    assert decision["override_used"] is True
-
+    # DSS-WO-ENG-019-R2 §A: selection is HOST-BOUND — an override can never
+    # bypass host/chain detection. A standard-method override remains standard
+    # on any host; an Alchemy override is honored ONLY on an Alchemy host on
+    # the documented supported-chain set (see the dedicated R2 regression for
+    # the incompatible-override downgrades).
     method, _, decision = build_subscription_params(
         1, {ROUTER}, url="wss://eth-mainnet.g.alchemy.com/v2/KEY",
         override="newPendingTransactions")
     assert method == "newPendingTransactions"
     assert decision["override_used"] is True
+    assert decision["override_downgraded_to_standard"] is False
+
+    # a standard-method override also stays standard on a NON-Alchemy host
+    method, _, _ = build_subscription_params(
+        1, {ROUTER}, url="wss://ethereum.drpc.org",
+        override="newPendingTransactions")
+    assert method == "newPendingTransactions"
 
     # invalid override fails closed
     import pytest
@@ -580,27 +588,147 @@ def test_explicit_endpoint_override_selects_the_method():
         __import__("mempool.watcher", fromlist=["MempoolWatcher"]).MempoolWatcher(
             "wss://ethereum.drpc.org", MagicMock(), {ROUTER}, chain_id=1,
             pending_subscription="bogus_pendingTransactions")
+    # DSS-WO-ENG-019 §A: the obsolete dRPC method is no longer permitted — an
+    # override carrying it fails closed exactly like an unknown value
+    with pytest.raises(ValueError):
+        build_subscription_params(1, {ROUTER}, url="wss://ethereum.drpc.org",
+                                  override="drpc_pendingTransactions")
+    with pytest.raises(ValueError):
+        __import__("mempool.watcher", fromlist=["MempoolWatcher"]).MempoolWatcher(
+            "wss://ethereum.drpc.org", MagicMock(), {ROUTER}, chain_id=1,
+            pending_subscription="drpc_pendingTransactions")
+    # exactly the two permitted methods exist
     assert VALID_SUBSCRIPTION_METHODS == {
         "newPendingTransactions", "alchemy_pendingTransactions",
-        "drpc_pendingTransactions",
     }
+    from mempool import providers as _prov
+    assert not hasattr(_prov, "DRPC_PENDING_SUBSCRIPTION")
 
 
-def test_drpc_endpoint_watcher_never_sends_alchemy_method():
-    # full offline handshake against a dRPC-style endpoint: the subscribe
-    # frame carries drpc_pendingTransactions with no filter object, and a full
-    # transaction-object notification is accepted and queued without a fetch
+def test_host_bound_override_selection_r2():
+    """DSS-WO-ENG-019-R2 §A — an explicit override can never bypass host/chain
+    detection: an incompatible alchemy_pendingTransactions override resolves
+    to the STANDARD method (visible in the decision diagnostics) and is never
+    sent as Alchemy on the wire."""
+    from mempool.providers import (
+        subscription_for, build_subscription_params, build_streams,
+        ALCHEMY_PENDING_SUBSCRIPTION, STANDARD_PENDING_SUBSCRIPTION,
+    )
+
+    # 1. dRPC host, automatic selection → standard method
+    assert subscription_for(1, "wss://ethereum.drpc.org") == \
+        STANDARD_PENDING_SUBSCRIPTION
+
+    # 2. dRPC host with an explicit Alchemy override → STANDARD on the wire,
+    #    no filter object, downgrade visible in the decision record
+    method, params, decision = build_subscription_params(
+        1, {ROUTER}, url="wss://ethereum.drpc.org",
+        override=ALCHEMY_PENDING_SUBSCRIPTION)
+    assert method == STANDARD_PENDING_SUBSCRIPTION
+    assert params == [STANDARD_PENDING_SUBSCRIPTION]      # no filter object
+    assert decision["override_used"] is True
+    assert decision["override_downgraded_to_standard"] is True
+    assert "never sent as Alchemy" in decision["reason"]
+    assert "provider=drpc" in decision["reason"]
+
+    # 3. unknown host with an Alchemy override → standard, same downgrade
+    method, params, decision = build_subscription_params(
+        1, {ROUTER}, url="wss://node.example/ws",
+        override=ALCHEMY_PENDING_SUBSCRIPTION)
+    assert method == STANDARD_PENDING_SUBSCRIPTION
+    assert params == [STANDARD_PENDING_SUBSCRIPTION]
+    assert decision["override_downgraded_to_standard"] is True
+    assert decision["provider"] == "unknown"
+
+    # 4. supported Alchemy host + documented chain → Alchemy method + filter
+    method, params, decision = build_subscription_params(
+        1, {ROUTER}, url="wss://eth-mainnet.g.alchemy.com/v2/KEY",
+        override=ALCHEMY_PENDING_SUBSCRIPTION)
+    assert method == ALCHEMY_PENDING_SUBSCRIPTION
+    assert params[1] == {"toAddress": [ROUTER], "hashesOnly": False}
+    assert decision["override_downgraded_to_standard"] is False
+
+    # 5. unsupported Alchemy chain → standard, including with an incompatible
+    #    Alchemy override (and no filter object either way)
+    assert subscription_for(42161, "wss://arb-mainnet.g.alchemy.com/v2/KEY") == \
+        STANDARD_PENDING_SUBSCRIPTION
+    method, params, decision = build_subscription_params(
+        42161, {ROUTER}, url="wss://arb-mainnet.g.alchemy.com/v2/KEY",
+        override=ALCHEMY_PENDING_SUBSCRIPTION)
+    assert method == STANDARD_PENDING_SUBSCRIPTION
+    assert params == [STANDARD_PENDING_SUBSCRIPTION]      # no filter object
+    assert decision["override_downgraded_to_standard"] is True
+
+    # 6. standard override remains standard on Alchemy and non-Alchemy hosts
+    for url in ("wss://eth-mainnet.g.alchemy.com/v2/KEY", "wss://ethereum.drpc.org",
+                "wss://node.example/ws"):
+        assert subscription_for(1, url,
+                                override=STANDARD_PENDING_SUBSCRIPTION) == \
+            STANDARD_PENDING_SUBSCRIPTION
+
+    # build_streams obeys the same host-bound rule (no production path can
+    # bypass it)
+    streams = build_streams(1, ["wss://ethereum.drpc.org",
+                                "wss://eth-mainnet.g.alchemy.com/v2/KEY"],
+                            override=ALCHEMY_PENDING_SUBSCRIPTION)
+    assert [s.subscription for s in streams] == [
+        STANDARD_PENDING_SUBSCRIPTION, ALCHEMY_PENDING_SUBSCRIPTION]
+    streams_unsupported = build_streams(
+        10, ["wss://opt-mainnet.g.alchemy.com/v2/KEY"],
+        override=ALCHEMY_PENDING_SUBSCRIPTION)
+    assert streams_unsupported[0].subscription == STANDARD_PENDING_SUBSCRIPTION
+
+    # watcher construction accepts the (valid) incompatible override; the
+    # downgrade happens at subscribe time with the decision recorded
+    w = make_watcher(rpc_ws_url="wss://ethereum.drpc.org",
+                     pending_subscription=ALCHEMY_PENDING_SUBSCRIPTION)
+    ws, caught = drive(w, [ack(), notification(HASH),
+                           websockets.ConnectionClosed(None, None)])
+    assert caught is None
+    assert ws.sent[0]["params"][0] == STANDARD_PENDING_SUBSCRIPTION  # the wire
+    assert len(ws.sent[0]["params"]) == 1                            # no filter
+    assert w._subscription_decision["override_used"] is True
+    assert w._subscription_decision["override_downgraded_to_standard"] is True
+    assert "never sent as Alchemy" in w._subscription_decision["reason"]
+
+    # 7. no dRPC production method or constant is reintroduced (the module
+    #    docstring's removal note is documentation, not a method)
+    from mempool import providers as _prov
+    from mempool.providers import VALID_SUBSCRIPTION_METHODS as _valid_methods
+    assert not hasattr(_prov, "DRPC_PENDING_SUBSCRIPTION")
+    assert "drpc_pendingTransactions" not in _valid_methods
+    assert not any(
+        getattr(_prov, n, None) == "drpc_pendingTransactions"
+        for n in dir(_prov) if not n.startswith("_")
+    )
+
+
+def test_drpc_endpoint_watcher_uses_standard_hash_notification_path():
+    # DSS-WO-ENG-019 §A regression: full offline handshake against a dRPC-style
+    # endpoint — the subscribe frame carries the STANDARD method (never a
+    # dRPC- or Alchemy-specific one) with no filter object, and the stream runs
+    # the standard hash-notification path: a hash-only notification is accepted,
+    # retrieved via eth_getTransactionByHash (dRPC must NOT be assumed to return
+    # full transaction objects through the standard method), and handed to the
+    # normal local filtering / queue accounting.
     w = make_watcher(rpc_ws_url="wss://ethereum.drpc.org")
-    ws, caught = drive(w, [ack(), notification(tx_dict()),
+    tx_return(w)                                      # hash → retrieval by hash
+    ws, caught = drive(w, [ack(), notification(HASH),
                            websockets.ConnectionClosed(None, None)])
     assert caught is None
     assert w._ws_state == WS_SUBSCRIBED
-    assert ws.sent[0]["params"][0] == "drpc_pendingTransactions"
+    assert ws.sent[0]["params"][0] == "newPendingTransactions"
     assert len(ws.sent[0]["params"]) == 1            # no filter object
     assert "alchemy" not in ws.sent[0]["params"][0]
-    assert w.stats["subscription_provider"] == "drpc"
-    assert w.stats["fetches_attempted"] == 0         # full-object notification
+    assert w.stats["subscription_provider"] == "drpc"  # diagnostics only
+    # standard hash path: the notification carried a hash, so the transaction
+    # was fetched by hash (not assumed to arrive in the notification), passed
+    # the existing local target filter (tx_dict() targets ROUTER) and queued
+    assert w.stats["fetches_attempted"] == 1
+    assert w.stats["fetches_succeeded"] == 1
     assert w.stats["transactions_queued"] == 1
+    tx = w._queue.get_nowait()
+    assert tx["hash"].lower() == HASH
 
 
 def test_status_snapshot_distinguishes_stages():

@@ -73,6 +73,27 @@ class SeedRecorder:
         return [s for _, seeds in self.slices for s in seeds]
 
 
+_CTX_HASH = "0x" + "cd" * 32
+
+
+def _run_block(engine, block, touched=frozenset()):
+    """DSS-WO-ENG-020-R2: see test_mi102b_r1a_fairness_failures._run_block —
+    supplies the production BlockContext and pre-verified pool provenance so
+    the real cross detector performs its pair lookups offline."""
+    from dataclasses import replace as dc_replace
+    from block_information import BlockContext
+    g = engine.graph
+    for pool in list(g._pool_index.keys()):
+        g.upsert_pool_edges([dc_replace(e, state_block=block,
+                                        state_block_hash=_CTX_HASH,
+                                        state_status="FRESH")
+                             for e in g.get_edges_for_pool(pool)])
+    return engine.process(block, touched_pools=touched,
+                          block_context=BlockContext(chain_id=1, number=block,
+                                                     block_hash=_CTX_HASH,
+                                                     parent_hash="", timestamp=0))
+
+
 class _PairCountingGraph:
     """Counts CrossProtocolDetector pair checks without touching the engine
     or the shared universe (which uses the real graph object)."""
@@ -328,7 +349,7 @@ class TestPairCheckBudgetPerBlock(unittest.TestCase):
     def test_event_free_scheduled_block_checks_each_pair_once_within_budget(self):
         with patch_quote_path():
             engine, counter = self._engine_with_pair_counter()
-            engine.process(100, touched_pools=frozenset())
+            _run_block(engine, 100)
         distinct = set(counter.pair_checks)
         anchors = {normalize_pair(WETH, USDC)}
         self.assertLessEqual(len(distinct), BoundedDiscoveryConfig().max_pair_checks,
@@ -344,7 +365,7 @@ class TestPairCheckBudgetPerBlock(unittest.TestCase):
             engine, counter = self._engine_with_pair_counter()
             # touched pools -> reactive cross_proto runs (anchors) AND the
             # scheduled batch starts (additional only, check_anchors=False)
-            engine.process(100, touched_pools=frozenset({P1}))
+            _run_block(engine, 100, frozenset({P1}))
         anchors = {normalize_pair(WETH, USDC)}
         distinct = set(counter.pair_checks)
         self.assertEqual(sum(1 for p in counter.pair_checks if p in anchors), 1,

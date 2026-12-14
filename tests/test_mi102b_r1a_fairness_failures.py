@@ -423,7 +423,7 @@ class TestReactiveFailureHandoff(unittest.TestCase):
             rec.fail_reactive = True        # reactive anchor stage fails (before any lookup)
             counter = _PairCountingGraph(self.graph)
             engine.detectors[1].graph = counter
-            engine.process(100, touched_pools=frozenset({P1}))
+            _run_block(engine, 100, frozenset({P1}))
             live = engine.last_scheduled_batch_info
             self.assertFalse(live["pair_checks_ok"],
                              "anchors were not checked successfully — pair checks not ok")
@@ -439,7 +439,7 @@ class TestReactiveFailureHandoff(unittest.TestCase):
             # next invocation (reactive not invoked): retry completes the
             # missing anchor + supplementary stages in one bounded call
             calls_before = len(counter.calls)
-            engine.process(101, touched_pools=frozenset())
+            _run_block(engine, 101)
             self.assertEqual(rec.scheduled_calls, [(101, True)],
                              "retry completes the missing anchor stage "
                              "(check_anchors=True) once, on the next invocation")
@@ -450,7 +450,7 @@ class TestReactiveFailureHandoff(unittest.TestCase):
             self.assertTrue(live2["anchor_stage_covered"])
             block = 102
             while engine._scheduled_batch is not None:
-                engine.process(block, touched_pools=frozenset())
+                _run_block(engine, block)
                 block += 1
             done = engine.last_scheduled_batch_info
         # every anchor pair was actually checked (by the successful retry)
@@ -481,7 +481,7 @@ class TestReactiveFailureHandoff(unittest.TestCase):
             engine.detectors[1].graph = counter
 
             calls_before = len(counter.calls)
-            engine.process(100, touched_pools=frozenset({P1}))  # batch start
+            _run_block(engine, 100, frozenset({P1}))  # batch start
             attempted = len(counter.calls) - calls_before
             live = engine.last_scheduled_batch_info
             # R1A3 §3: the reactive invocation issued THREE pair-lookup
@@ -511,7 +511,7 @@ class TestReactiveFailureHandoff(unittest.TestCase):
             # failure applied only to the reactive invocation of block 100.
             counter.fail_after = None
             calls_before = len(counter.calls)
-            engine.process(101, touched_pools=frozenset())
+            _run_block(engine, 101)
             retry_calls = len(counter.calls) - calls_before
             self.assertLessEqual(retry_calls, 30, "retry invocation within budget")
             self.assertEqual(rec.scheduled_calls, [(101, True)],
@@ -522,7 +522,7 @@ class TestReactiveFailureHandoff(unittest.TestCase):
             self.assertTrue(live2["anchor_stage_covered"])
             block = 102
             while engine._scheduled_batch is not None:
-                engine.process(block, touched_pools=frozenset())
+                _run_block(engine, block)
                 block += 1
             done = engine.last_scheduled_batch_info
         # every anchor pair was checked across the two invocations
@@ -618,7 +618,7 @@ class TestPairStageSeedExhaustion(unittest.TestCase):
             rec.fail_reactive = True
             counter = _PairCountingGraph(g)
             engine.detectors[1].graph = counter
-            engine.process(100, touched_pools=frozenset({P1}))
+            _run_block(engine, 100, frozenset({P1}))
             live = engine.last_scheduled_batch_info
             self.assertEqual(live["seeds_total"], 0, "universe + queue provided zero seeds")
             self.assertEqual(live["main_pending"], 0, "no cycle queue to exhaust")
@@ -634,7 +634,7 @@ class TestPairStageSeedExhaustion(unittest.TestCase):
             self.assertEqual(rec.scheduled_calls, [],
                              "no scheduled anchor repetition in the failing block")
             rec.fail_reactive = False
-            engine.process(101, touched_pools=frozenset())
+            _run_block(engine, 101)
             live2 = engine.last_scheduled_batch_info
             self.assertTrue(live2["complete"], "the recovery invocation completed the batch")
             self.assertTrue(live2["pair_checks_ok"])
@@ -660,7 +660,7 @@ class TestPairStageSeedExhaustion(unittest.TestCase):
             rec.fail_reactive = True
             counter = _PairCountingGraph(g)
             engine.detectors[1].graph = counter
-            engine.process(100, touched_pools=frozenset({touched_gate}))
+            _run_block(engine, 100, frozenset({touched_gate}))
             live = engine.last_scheduled_batch_info
             self.assertEqual(live["seeds_total"], 1, "exactly one scheduled seed")
             self.assertEqual(live["seeds_processed"], 1,
@@ -674,7 +674,7 @@ class TestPairStageSeedExhaustion(unittest.TestCase):
             self.assertEqual(rec.scheduled_calls, [],
                              "no scheduled anchor repetition in the failing block")
             rec.fail_reactive = False
-            engine.process(101, touched_pools=frozenset())
+            _run_block(engine, 101)
             live2 = engine.last_scheduled_batch_info
             self.assertTrue(live2["complete"])
             self.assertTrue(live2["pair_checks_ok"])
@@ -698,11 +698,11 @@ class TestPairStageSeedExhaustion(unittest.TestCase):
             rec.fail_reactive = True
             counter = _PairCountingGraph(g)
             engine.detectors[1].graph = counter
-            engine.process(100, touched_pools=frozenset({touched_gate}))  # defer + exhaust
+            _run_block(engine, 100, frozenset({touched_gate}))  # defer + exhaust
             self.assertIsNotNone(engine._scheduled_batch)
             rec.fail_reactive = False
             rec.fail_next = 1
-            engine.process(101, touched_pools=frozenset())                # scheduled retry fails
+            _run_block(engine, 101)                              # scheduled retry fails
             live = engine.last_scheduled_batch_info
             self.assertFalse(live["complete"])
             self.assertFalse(live["pair_checks_ok"])
@@ -714,7 +714,7 @@ class TestPairStageSeedExhaustion(unittest.TestCase):
                                  "a scheduled failure on the final slice must retain the "
                                  "pending stage for its bounded retry, not clear the batch")
             self.assertEqual(rec.scheduled_calls, [(101, True)])
-            engine.process(102, touched_pools=frozenset())                # recovery
+            _run_block(engine, 102)                              # recovery
             live2 = engine.last_scheduled_batch_info
             self.assertTrue(live2["complete"])
             self.assertTrue(live2["pair_checks_ok"])
@@ -1005,6 +1005,29 @@ class TestFailureVisibility(unittest.TestCase):
 # §4 — Strengthened pair-check budget assertions
 # ═════════════════════════════════════════════════════════════════════════════
 
+_CTX_HASH = "0x" + "cd" * 32
+
+
+def _run_block(engine, block, touched=frozenset()):
+    """DSS-WO-ENG-020-R2: run one engine invocation the way production does —
+    with the canonical BlockContext (main.py supplies it from the block
+    collector) and every graph pool verified against that context, so the
+    real cross-protocol detectors perform their bounded pair lookups without
+    issuing RPC (tests stay offline; StubW3 cannot serve reads)."""
+    from dataclasses import replace as dc_replace
+    from block_information import BlockContext
+    g = engine.graph
+    for pool in list(g._pool_index.keys()):
+        g.upsert_pool_edges([dc_replace(e, state_block=block,
+                                        state_block_hash=_CTX_HASH,
+                                        state_status="FRESH")
+                             for e in g.get_edges_for_pool(pool)])
+    return engine.process(block, touched_pools=touched,
+                          block_context=BlockContext(chain_id=1, number=block,
+                                                     block_hash=_CTX_HASH,
+                                                     parent_hash="", timestamp=0))
+
+
 class _PairCountingGraph:
     """Counts EVERY all_edges_for_pair call (not just distinct pairs)."""
 
@@ -1070,7 +1093,7 @@ class TestPairCheckCallBudget(unittest.TestCase):
     def test_event_free_block_call_count_and_uniqueness(self):
         with patch_quote_path():
             engine, counter, anchors = self._engine_with_counter()
-            engine.process(100, touched_pools=frozenset())
+            _run_block(engine, 100)
         calls = counter.calls
         self.assertLessEqual(len(calls), 30, f"total CALL count must be <= 30: {len(calls)}")
         self.assertEqual(len(calls), len(set(calls)), "no duplicate pair checks in the block")
@@ -1081,7 +1104,7 @@ class TestPairCheckCallBudget(unittest.TestCase):
     def test_touched_plus_scheduled_block_call_count_and_uniqueness(self):
         with patch_quote_path():
             engine, counter, anchors = self._engine_with_counter()
-            engine.process(100, touched_pools=frozenset({P1}))
+            _run_block(engine, 100, frozenset({P1}))
         calls = counter.calls
         self.assertLessEqual(len(calls), 30, f"total CALL count must be <= 30: {len(calls)}")
         self.assertEqual(len(calls), len(set(calls)), "no duplicate pair checks block-wide")

@@ -10,6 +10,12 @@ and compare only pools whose provenance then records FRESH at the context
 number+hash. A missing context disables comparison entirely — no silent
 stored-price fallback. All RPC and adapter responses are mocked; no live
 provider sessions.
+
+DSS-WO-ENG-020-R3 adds the refreshed-price regressions (test_11 / test_12):
+the pinned selected-set refresh must APPLY the freshly read state (new
+reserves / spot rates), and the emitted candidate must be priced from the
+refreshed values — failing if a refresh merely stamps the previous stored
+values FRESH without applying the new state.
 """
 from __future__ import annotations
 
@@ -17,6 +23,8 @@ import math
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -67,7 +75,11 @@ def _edge(pool, protocol, t_in, t_out, *, rate_usd=2000.0, version=2,
         kw["metadata"] = {"spot_rate": rate}
     sqrt = 0
     if version == 3:
-        base = _rate_wei(rate_usd) if t_in == WETH else 1.0 / _rate_wei(rate_usd)
+        # sqrt_price_x96 encodes the POOL price (token1-wei per token0-wei,
+        # direction-independent): PoolEdge.exchange_rate derives it once and
+        # inverts per edge direction. Encoding a per-direction base here
+        # mispriced one direction by the square of the rate (R3 fixture fix).
+        base = _rate_wei(rate_usd)
         sqrt = int((2 ** 96) * math.sqrt(base))
     return PoolEdge(
         pool_address=pool, dex_name=protocol, token_in=t_in, token_out=t_out,
@@ -114,14 +126,31 @@ def _ctx(block_number: int = BLOCK, block_hash: str = HASH_N) -> BlockContext:
 
 
 class _Recorder:
-    """Records multicall3 / adapter refresh invocations (addresses + pin)."""
+    """Records multicall3 / adapter refresh invocations (addresses + pin).
 
-    def __init__(self, done=None, fail_unpinned=False, raise_exc=None):
+    ``new_state`` optionally models the value-application half of a real
+    pinned refresh: ``multicall3_bulk_refresh`` / ``refresh_pools_batched``
+    do not merely report completion — they fetch the contract state at the
+    pinned block and UPSERT the fresh reserves/spot rates into the graph
+    BEFORE the synchronizer stamps provenance on top (DSS-WO-ENG-020-R3).
+    Each entry maps pool address -> (protocol, rate_usd, version, spot_rate).
+    """
+
+    def __init__(self, done=None, fail_unpinned=False, raise_exc=None,
+                 new_state=None):
         self.calls: list[set[str]] = []
         self.pins: list = []
         self.done = {a.lower() for a in (done or ())}
         self.fail_unpinned = fail_unpinned
         self.raise_exc = raise_exc
+        self.new_state = new_state or {}
+
+    def _apply(self, graph, low):
+        for pool, (protocol, rate, version, spot) in self.new_state.items():
+            if pool in low:
+                graph.upsert_pool_edges(
+                    _pool(pool, protocol, rate_usd=rate, version=version,
+                          spot_rate=True if spot else None))
 
     def multicall(self, w3, graph, cache, addresses, chunk_size=300, *,
                   block_identifier=None):
@@ -130,6 +159,7 @@ class _Recorder:
         self.pins.append(block_identifier)
         if self.raise_exc is not None:
             raise self.raise_exc
+        self._apply(graph, low)
         return {a for a in self.done if a in low}
 
     def adapter(self, w3, graph, cache, addresses, *, block_identifier=None):
@@ -138,6 +168,7 @@ class _Recorder:
         self.pins.append(block_identifier)
         if self.raise_exc is not None:
             raise self.raise_exc
+        self._apply(graph, low)
         if self.fail_unpinned:
             return set(), {a for a in self.done if a in low}
         return {a for a in self.done if a in low}, set()
@@ -400,3 +431,100 @@ def test_10_stable_imbalance_selected_refresh_and_metadata():
     # missing context → no comparison
     g3 = _graph(curve, amm)
     assert _stable_detector(g3).on_block(BLOCK) == []
+
+
+# ── DSS-WO-ENG-020-R3: refreshed-price regressions ───────────────────────────
+# The selected-set refresh must not only re-verify provenance — it must APPLY
+# the state read at the pinned block, and the emitted candidate must be priced
+# from that refreshed state. Both tests below assert exact rates/spreads
+# derived from the NEW block-N quote; they fail if a refresh merely stamps the
+# previous stored values FRESH, or if the detector compares pre-refresh edges.
+
+def test_11_refreshed_price_is_used_not_previous_stored_price():
+    """Native V2/V3: Pool A is verified at block N; Pool B carries an OLDER
+    stored price from N-1. The selected-set refresh reads B's contract state
+    AT N — which has MOVED (2050 → 2500 USDC per WETH) — and the emitted
+    candidate must be priced from the refreshed state, not from B's previous
+    stored price."""
+    g = _graph(_pool(P_V2, "uniswap_v2", rate_usd=2000.0, state_block=BLOCK,
+                     state_status="FRESH", state_block_hash=HASH_N),
+               _pool(P_V3, "uniswap_v3", rate_usd=2050.0, version=3,
+                     state_block=BLOCK - 1, state_status="FRESH",
+                     state_block_hash=OLD_HASH))
+    # premise: B's stored graph state IS the old N-1 quote
+    for e in g.get_edges_for_pool(P_V3):
+        assert e.state_block == BLOCK - 1
+        assert e.state_block_hash == OLD_HASH
+
+    # the pinned block-N Multicall3 read of B applies the MOVED state
+    rec = _Recorder(done={P_V3},
+                    new_state={P_V3: ("uniswap_v3", 2500.0, 3, False)})
+    with patch("block_information.multicall3_bulk_refresh", rec.multicall):
+        out = _detector(g).on_block(BLOCK, block_context=_ctx())
+
+    assert rec.calls == [{P_V3}], "only the stale venue is selected for refresh"
+    assert rec.pins == [BLOCK]
+    assert len(out) == 1
+    meta = out[0].metadata
+    # the detector compares the USDC->WETH direction (normalized pair key);
+    # rates: A (verified at N, unchanged 2000) vs B (refreshed 2500)
+    expected_sell = 1.0 / _rate_wei(2000.0)
+    expected_buy = 1.0 / _rate_wei(2500.0)
+    # spread from the REFRESHED quote is 25% — from the stored N-1 quote it
+    # would be ~2.44%; the exact-value assertions reject the stale price.
+    assert meta["spread_pct"] == pytest.approx(25.0, rel=1e-6)
+    assert meta["buy_protocol"] == "uniswap_v3"
+    assert meta["sell_protocol"] == "uniswap_v2"
+    assert meta["buy_rate"] == pytest.approx(expected_buy, rel=1e-6)
+    assert meta["sell_rate"] == pytest.approx(expected_sell, rel=1e-6)
+    assert meta["verified_state_block"] == BLOCK
+    assert meta["verified_state_block_hash"] == HASH_N
+    # the graph itself holds the APPLIED refreshed values under FRESH@N@hash
+    for e in g.get_edges_for_pool(P_V3):
+        assert e.state_status == "FRESH"
+        assert e.state_block == BLOCK
+        assert e.state_block_hash == HASH_N
+        new_rate = _rate_wei(2500.0) if e.token_in == WETH else 1.0 / _rate_wei(2500.0)
+        assert e.exchange_rate == pytest.approx(new_rate, rel=1e-6)
+
+
+def test_12_adapter_refreshed_price_is_used_not_previous_stored_price():
+    """Adapter-backed equivalent (Curve spot-rate pricing): Pool A (native
+    V2) verified at N; the adapter pool carries an older stored spot rate
+    from N-1; the pinned adapter refresh applies the moved block-N spot rate
+    and the candidate is priced from the refreshed value. Uses the existing
+    adapter fixture — no new infrastructure."""
+    g = _graph(_pool(P_V2, "uniswap_v2", rate_usd=2000.0, state_block=BLOCK,
+                     state_status="FRESH", state_block_hash=HASH_N),
+               _pool(P_CURVE, "curve", rate_usd=2050.0, spot_rate=True,
+                     state_block=BLOCK - 1, state_status="FRESH",
+                     state_block_hash=OLD_HASH))
+    for e in g.get_edges_for_pool(P_CURVE):
+        assert e.state_block == BLOCK - 1
+    rec = _Recorder(done={P_CURVE},
+                    new_state={P_CURVE: ("curve", 2400.0, 2, True)})
+    with patch("registry.refresh_pools_batched", rec.adapter):
+        out = _detector(g).on_block(BLOCK, block_context=_ctx())
+
+    # A is already verified at N — only the stale adapter pool is selected
+    assert rec.calls == [{P_CURVE}]
+    assert rec.pins == [BLOCK]
+    assert len(out) == 1
+    meta = out[0].metadata
+    expected_sell = 1.0 / _rate_wei(2000.0)
+    expected_buy = 1.0 / _rate_wei(2400.0)
+    # refreshed quote: 2400 vs 2000 = 20%; the stored N-1 quote would be ~2.44%
+    assert meta["spread_pct"] == pytest.approx(20.0, rel=1e-6)
+    assert meta["buy_protocol"] == "curve"
+    assert meta["sell_protocol"] == "uniswap_v2"
+    assert meta["buy_rate"] == pytest.approx(expected_buy, rel=1e-6)
+    assert meta["sell_rate"] == pytest.approx(expected_sell, rel=1e-6)
+    assert meta["verified_state_block"] == BLOCK
+    assert meta["verified_state_block_hash"] == HASH_N
+    for e in g.get_edges_for_pool(P_CURVE):
+        assert e.state_status == "FRESH"
+        assert e.state_block == BLOCK
+        assert e.state_block_hash == HASH_N
+        assert e.state_source == "onchain:curve:block_log"
+        new_spot = _rate_wei(2400.0) if e.token_in == WETH else 1.0 / _rate_wei(2400.0)
+        assert e.exchange_rate == pytest.approx(new_spot, rel=1e-6)

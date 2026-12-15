@@ -249,14 +249,18 @@ def _block_pinned_identifier(ctx: "BlockContext | None") -> int | dict | None:
     """DSS-WO-ENG-020-R4: eth_call block identifier for a state refresh.
 
     With a context block hash this returns the EIP-1898 exact-hash identifier
-    ``{"blockHash": <hash>, "requireCanonical": True}``. web3.py (6.x, probed
-    offline) passes such a dict verbatim as the second eth_call RPC parameter,
-    so the read is served from — or rejected against — exactly the context
-    block: a reorged sibling at the same height, a pruned header, or a
-    provider that cannot serve hash-addressed calls FAILS the read, and the
-    existing exception paths mark the pool UNCERTAIN (fail closed). Only then
-    may ``_stamp`` claim the context hash as the provenance of the state
-    actually read. Without a hash the legacy height-pinned int identifier is
+    ``{"blockHash": <hash>, "requireCanonical": True}``. The read is issued
+    at the w3.eth.call boundary (utils.multicall3._aggregate3_call,
+    DSS-WO-ENG-020-R5), where web3.py passes such a dict verbatim as the
+    second eth_call RPC parameter, so the read is served from — or rejected
+    against — exactly the context block: a reorged sibling at the same
+    height, a pruned header, or a provider that cannot serve hash-addressed
+    calls FAILS the read, and the existing exception paths mark the pool
+    UNCERTAIN (fail closed). Only then may ``_stamp`` claim the context hash
+    as the provenance of the state actually read. (web3 6.20.4's
+    ContractFunction.call sugar cannot transmit this identifier — it rejects
+    EIP-1898 dicts outright and silently resolves hash strings to numbers.)
+    Without a hash the legacy height-pinned int identifier is
     kept (number-only — no hash may be stamped); ``None`` means latest-state
     (no context at all — callers must never stamp FRESH for it).
     """

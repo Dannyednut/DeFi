@@ -37,6 +37,11 @@ from detectors.protocol_opportunities import (
     CrossProtocolDetector, StableImbalanceDetector, _verified_in_context,
 )
 from graph import PoolEdge, TokenGraph
+from protocols.base import ProtocolAdapter
+from registry import PoolRef
+from utils.multicall3 import MULTICALL3_ADDRESS, multicall3_bulk_refresh_adapters
+from web3 import Web3 as _RealWeb3
+from web3.providers.base import BaseProvider
 
 CHAIN = get_chain()
 WETH = CHAIN.wrapped_native.lower()
@@ -660,3 +665,164 @@ def test_16_hashless_context_keeps_height_pinned_identifier():
     rec2 = _Recorder(done={P_V2, P_V3})
     with patch("block_information.multicall3_bulk_refresh", rec2.multicall):
         assert _detector(g).on_block(BLOCK, block_context=_ctx(block_hash="")) == []
+
+
+# ── DSS-WO-ENG-020-R5: EIP-1898 through the REAL Web3.py contract-call boundary ──
+# R4 asserted the identifier at the multicall3_bulk_refresh / refresh_pools_batched
+# boundaries (mocked there). R5 closes the remaining gap: drive the REAL
+# Web3.py 6.20.4 formatting and request pipeline with a provider that records
+# the actual JSON-RPC request, and verify the wire-level eth_call parameters:
+# method `eth_call`, second parameter EXACTLY {"blockHash": ctx hash,
+# "requireCanonical": True}, no conversion to a block number, no removal or
+# alteration of requireCanonical.
+#
+# R5 finding exercised here: web3.py 6.20.4's ContractFunction.call() sugar
+# CANNOT transmit the EIP-1898 dict — its parse_block_identifier()
+# pre-validation raises BlockNumberOutofRange before any RPC, and its only
+# accepted hash forms (hex string / bytes) are silently resolved to a NUMBER
+# via an extra eth_getBlockByHash (re-introducing the reorg window this work
+# order forbids). Per the work order's §2, production therefore issues the
+# pinned aggregate3 read at the w3.eth.call boundary
+# (utils.multicall3._aggregate3_call: same Multicall3 contract object, same
+# encoded calldata — selector 0x82ad56cb — same value=0), whose
+# formatting/request path passes the dict verbatim. The native path (test_17)
+# runs the unmocked synchronizer → real multicall3_bulk_refresh chain; the
+# adapter path (test_18) runs the real multicall3_bulk_refresh_adapters (the
+# function registry.refresh_pools_batched delegates to). Aggregate3 results
+# come back as an ABI-encoded empty tuple array, so both tests additionally
+# observe the fail-closed ending (UNCERTAIN, nothing stamped) with zero
+# value-application side effects.
+
+# ABI-encoded empty ((bool,bytes)[]) — offset word (0x20) + length word (0).
+_EMPTY_AGG_RESULT = "0x" + "00" * 31 + "20" + "00" * 32
+
+
+class _JsonRpcRecorder(BaseProvider):
+    """Provider that records every raw JSON-RPC request the real Web3.py
+    pipeline emits (post request-formatters, pre wire serialization)."""
+
+    is_async = False
+    global_ccip_read_enabled = False
+
+    def __init__(self, result_hex: str = _EMPTY_AGG_RESULT):
+        super().__init__()
+        self.requests: list[tuple[str, list]] = []
+        self._result_hex = result_hex
+
+    def make_request(self, method, params):
+        self.requests.append((method, list(params)))
+        return {"jsonrpc": "2.0", "id": 1, "result": self._result_hex}
+
+    def is_connected(self):
+        return True
+
+
+def _eth_call_params(recorder: _JsonRpcRecorder) -> list:
+    """Return the params of the single eth_call request, failing if the
+    pipeline made any other unexpected RPC request on the way. The one
+    ``eth_chainId`` pre-flight is web3 6.20.4's validation middleware —
+    expected library behavior, not a block read."""
+    eth_calls = [p for (m, p) in recorder.requests if m == "eth_call"]
+    others = [m for (m, p) in recorder.requests if m != "eth_call"]
+    assert others == ["eth_chainId"], f"unexpected extra RPC methods: {others}"
+    assert len(eth_calls) == 1, f"expected exactly one eth_call, got {eth_calls}"
+    params = eth_calls[0]
+    assert len(params) == 2, "eth_call must carry exactly tx + block identifier"
+    return params
+
+
+def _assert_aggregate3_eth_call(recorder: _JsonRpcRecorder, block_hash: str) -> None:
+    """The shared wire-level assertion for both refresh routes (R5)."""
+    tx, ident = _eth_call_params(recorder)
+    # Second parameter: the EIP-1898 dict, EXACTLY — no conversion to a
+    # block number (a dict, not an int/hex string), no dropped or altered
+    # requireCanonical.
+    assert ident == {"blockHash": block_hash, "requireCanonical": True}
+    assert isinstance(ident, dict)
+    assert "blockNumber" not in ident
+    assert isinstance(ident["blockHash"], str)
+    assert ident["requireCanonical"] is True
+    # It really is the Multicall3 aggregate3 boundary: recipient is the
+    # canonical Multicall3 address and the calldata selector matches
+    # aggregate3((address,bool,bytes)[]).
+    assert tx["to"].lower() == MULTICALL3_ADDRESS.lower()
+    selector = _RealWeb3.keccak(text="aggregate3((address,bool,bytes)[])")[:4]
+    assert bytes.fromhex(tx["data"][2:])[:4] == selector
+
+
+class _StubBatchAdapter(ProtocolAdapter):
+    """Minimal adapter-backed route into the SAME aggregate3 boundary —
+    build_refresh_calls returns one real ABI-encoded read (encoded through
+    the real Web3.py encoder), exactly the shape production adapters emit."""
+
+    protocol = "stub_batched"
+
+    def __init__(self, w3, dex_config=None):
+        super().__init__(w3, dex_config)
+        contract = w3.eth.contract(
+            address=_RealWeb3.to_checksum_address(P_CURVE),
+            abi=[{"name": "getReserves", "type": "function",
+                  "stateMutability": "view", "inputs": [],
+                  "outputs": [{"name": "r0", "type": "uint112"},
+                              {"name": "r1", "type": "uint112"}]}],
+        )
+        self._call_data = contract.encodeABI(fn_name="getReserves")
+
+    def discover_pair(self, token_in, token_out):
+        return []
+
+    def load_pool(self, pool):
+        return None
+
+    def quote_exact_in(self, pool, token_in, amount_in):
+        return None
+
+    def supports_batched_refresh(self):
+        return True
+
+    def build_refresh_calls(self, pool):
+        return [{"target": _RealWeb3.to_checksum_address(P_CURVE),
+                 "allowFailure": True, "callData": self._call_data}]
+
+    def decode_refresh_result(self, pool, raw_results):
+        return None
+
+
+def test_17_native_multicall_eth_call_carries_exact_block_hash():
+    """Native route: real ProtocolStateSynchronizer.refresh_by_addresses →
+    real multicall3_bulk_refresh → REAL Web3.py contract-call boundary
+    (aggregate3(...).call). The recorded JSON-RPC request must be eth_call
+    with the exact EIP-1898 block-hash identifier — no mocks in between."""
+    g = _graph(_pool(P_V2, "uniswap_v2", rate_usd=2000.0, state_block=BLOCK - 1,
+                     state_status="FRESH", state_block_hash=OLD_HASH))
+    recorder = _JsonRpcRecorder()
+    sync = ProtocolStateSynchronizer(_RealWeb3(recorder), g, None)
+    # NO patches — the identifier must survive the real ABI encoding, request
+    # formatting and middleware pipeline into the JSON-RPC request.
+    refreshed = sync.refresh_by_addresses({P_V2}, _ctx())
+
+    _assert_aggregate3_eth_call(recorder, HASH_N)
+    # empty (well-formed) aggregate3 result → fail-closed ending: nothing
+    # claimed refreshed, nothing stamped (existing partial-failure semantics)
+    assert refreshed == set()
+    for e in g.get_edges_for_pool(P_V2):
+        assert e.state_status == "UNCERTAIN"
+        assert e.state_block == 0
+        assert e.state_block_hash == ""
+        assert e.state_source == "multicall_incomplete"
+
+
+def test_18_adapter_refresh_eth_call_carries_exact_block_hash():
+    """Adapter-backed route: real multicall3_bulk_refresh_adapters (the
+    function registry.refresh_pools_batched delegates to) → the SAME real
+    Web3.py contract-call boundary → eth_call with the exact EIP-1898
+    block-hash identifier, identical to the native route's wire parameters."""
+    recorder = _JsonRpcRecorder()
+    w3 = _RealWeb3(recorder)
+    ref = PoolRef(P_CURVE, "curve", "curve", WETH, USDC, 0, {})
+    out = multicall3_bulk_refresh_adapters(
+        w3, [(ref, _StubBatchAdapter(w3))], block_identifier=_pin())
+
+    _assert_aggregate3_eth_call(recorder, HASH_N)
+    # same empty aggregate3 result → no decoded state → nothing reported
+    assert out == {}

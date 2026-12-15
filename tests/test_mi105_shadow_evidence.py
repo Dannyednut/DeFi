@@ -488,28 +488,23 @@ class TestUncertainStatePersistence(unittest.TestCase):
     def test_batched_reads_are_pinned_to_the_given_block(self):
         captured = {}
 
-        class FakeFunctions:
-            def aggregate3(self, calls):
-                captured["calls"] = calls
-                holder = self
-
-                class Pending:
-                    def call(self, kwargs, block_identifier=None):
-                        captured["kwargs"] = kwargs
-                        captured["block_identifier"] = block_identifier
-                        return [(True, b"\x00" * 96)] * len(calls)
-
-                return Pending()
-
-        class FakeMc:
-            functions = FakeFunctions()
+        # DSS-WO-ENG-020-R5: the pinned read now issues at the w3.eth.call
+        # boundary via mc3._aggregate3_call (web3 6.20.4's ContractFunction.call
+        # sugar cannot transmit EIP-1898 identifiers). The mock point moves to
+        # that seam; the assertion (the given block reaches the read) is unchanged.
+        def fake_aggregate3_call(w3, mc, calls, block_identifier=None):
+            captured["calls"] = calls
+            captured["block_identifier"] = block_identifier
+            return [(True, b"\x00" * 96)]
 
         graph = T._graph()
         orig = {
-            "get": mc3._get_multicall3, "is_v3": mc3._is_v3,
+            "call": mc3._aggregate3_call, "get": mc3._get_multicall3,
+            "is_v3": mc3._is_v3,
             "enc": mc3._encode_get_reserves, "dec": mc3._decode_get_reserves,
         }
-        mc3._get_multicall3 = lambda w3: FakeMc()
+        mc3._aggregate3_call = fake_aggregate3_call
+        mc3._get_multicall3 = lambda w3: object()
         mc3._is_v3 = lambda graph, addr: False
         mc3._encode_get_reserves = lambda w3, addr: b"\x00"
         mc3._decode_get_reserves = lambda w3, addr, data: (10**18, 2 * 10**18, 0)
@@ -517,33 +512,31 @@ class TestUncertainStatePersistence(unittest.TestCase):
             updated = mc3.multicall3_bulk_refresh(
                 T.StubW3(), graph, None, {P1.lower()}, block_identifier=777)
         finally:
-            mc3._get_multicall3, mc3._is_v3 = orig["get"], orig["is_v3"]
+            mc3._aggregate3_call, mc3._get_multicall3 = orig["call"], orig["get"]
+            mc3._is_v3 = orig["is_v3"]
             mc3._encode_get_reserves, mc3._decode_get_reserves = orig["enc"], orig["dec"]
         self.assertEqual(updated, {P1.lower()})
         self.assertEqual(captured["block_identifier"], 777)
 
     def test_partial_v3_read_is_not_a_complete_refresh(self):
-        class FakeFunctions:
-            def aggregate3(self, calls):
-                holder = self
-
-                class Pending:
-                    def call(self, kwargs, block_identifier=None):
-                        # slot0 succeeds, liquidity call FAILS → partial read
-                        return [(True, b"\x01" * 40), (False, b"")]
-
-                return Pending()
+        # DSS-WO-ENG-020-R5: canned results move to the _aggregate3_call seam
+        # (same payload as the previous ContractFunction.call mock).
+        def fake_aggregate3_call(w3, mc, calls, block_identifier=None):
+            # slot0 succeeds, liquidity call FAILS → partial read
+            return [(True, b"\x01" * 40), (False, b"")]
 
         class FakeMc:
-            functions = FakeFunctions()
+            pass
 
         graph = T._graph()
         orig = {
+            "call": mc3._aggregate3_call,
             "get": mc3._get_multicall3, "is_v3": mc3._is_v3,
             "s0e": mc3._encode_slot0, "s0d": mc3._decode_slot0,
             "lie": mc3._encode_liquidity, "lid": mc3._decode_liquidity,
             "enc": mc3._encode_get_reserves, "dec": mc3._decode_get_reserves,
         }
+        mc3._aggregate3_call = fake_aggregate3_call
         mc3._get_multicall3 = lambda w3: FakeMc()
         mc3._is_v3 = lambda graph, addr: True
         mc3._encode_slot0 = lambda w3, addr: b"\x00"
@@ -556,7 +549,8 @@ class TestUncertainStatePersistence(unittest.TestCase):
             updated = mc3.multicall3_bulk_refresh(T.StubW3(), graph, None, {P1.lower()})
         finally:
             for k, v in orig.items():
-                setattr(mc3, {"get": "_get_multicall3", "is_v3": "_is_v3",
+                setattr(mc3, {"call": "_aggregate3_call",
+                              "get": "_get_multicall3", "is_v3": "_is_v3",
                               "s0e": "_encode_slot0", "s0d": "_decode_slot0",
                               "lie": "_encode_liquidity", "lid": "_decode_liquidity",
                               "enc": "_encode_get_reserves",

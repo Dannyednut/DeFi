@@ -546,11 +546,12 @@ def refresh_pools_batched(
     block) — callers must keep the refreshed values but mark their provenance
     UNCERTAIN / unverified instead of attaching a false block/hash stamp.
 
-    DSS-WO-ENG-020-R4: ``block_identifier`` may be an EIP-1898 exact-hash
-    dict ``{"blockHash": ..., "requireCanonical": True}`` (web3.py passes it
-    verbatim to eth_call — the read is served from, or fails closed against,
-    exactly that hash) or a height int; any type of supplied block counts as
-    pinned, ``None`` stays latest-state.
+    DSS-WO-ENG-020-R4/R5: ``block_identifier`` may be an EIP-1898 exact-hash
+    dict ``{"blockHash": ..., "requireCanonical": True}`` (issued at the
+    w3.eth.call boundary via utils.multicall3._aggregate3_call — web3.py
+    passes it verbatim to eth_call; the read is served from, or fails closed
+    against, exactly that hash) or a height int; any type of supplied block
+    counts as pinned, ``None`` stays latest-state.
 
     This is the "curve/balancer/other adapters should build the calls
     instead" fast path — see ProtocolAdapter.build_refresh_calls() /

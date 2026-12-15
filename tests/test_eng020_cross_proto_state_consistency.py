@@ -125,6 +125,13 @@ def _ctx(block_number: int = BLOCK, block_hash: str = HASH_N) -> BlockContext:
                         parent_hash="", timestamp=0)
 
 
+def _pin(block_hash: str = HASH_N) -> dict:
+    """DSS-WO-ENG-020-R4: the EIP-1898 exact-hash identifier every pinned
+    refresh read must carry — the read is served from (or rejected against)
+    exactly this block, never merely the height."""
+    return {"blockHash": block_hash, "requireCanonical": True}
+
+
 class _Recorder:
     """Records multicall3 / adapter refresh invocations (addresses + pin).
 
@@ -213,7 +220,7 @@ def test_1_touched_pool_bring_untouched_venue_to_current_block():
         out = _detector(g).on_block(BLOCK, block_context=_ctx())
     # only the not-yet-verified pool was selected for the selected-set refresh
     assert rec.calls == [{P_V3}]
-    assert rec.pins == [BLOCK]
+    assert rec.pins == [_pin()]
     assert len(out) == 1
     meta = out[0].metadata
     assert meta["verified_state_block"] == BLOCK
@@ -270,7 +277,7 @@ def test_3_pairs_deduplicated_into_one_selected_set_refresh():
         out = _detector(g).on_block(BLOCK, block_context=_ctx())
     assert len(rec.calls) == 1, "one selected-set refresh, not one per pair"
     assert rec.calls[0] == expected_union, "unique addresses, deduplicated"
-    assert rec.pins == [BLOCK]
+    assert rec.pins == [_pin()]
     # both candidate pairs emitted from the single deduplicated refresh
     assert len(out) == 2
 
@@ -307,7 +314,7 @@ def test_5_native_and_adapter_backed_combination_after_pinned_refresh():
     # one refresh_by_addresses invocation, split once per protocol class
     assert len(rec.calls) == 2
     assert {next(iter(c)) for c in rec.calls} == {P_V2, P_CURVE}
-    assert all(p == BLOCK for p in rec.pins)
+    assert all(p == _pin() for p in rec.pins)
     assert len(out) == 1
     protocols = {out[0].metadata["buy_protocol"], out[0].metadata["sell_protocol"]}
     assert protocols == {"uniswap_v2", "curve"}
@@ -329,7 +336,7 @@ def test_6_adapter_pool_receives_full_pinned_provenance():
     with patch("registry.refresh_pools_batched", rec.adapter):
         refreshed = sync.refresh_by_addresses({P_CURVE}, ctx)
     assert refreshed == {P_CURVE}
-    assert rec.pins == [BLOCK]
+    assert rec.pins == [_pin()]
     for e in g.get_edges_for_pool(P_CURVE):
         assert e.state_status == "FRESH"
         assert e.state_block == BLOCK
@@ -463,7 +470,7 @@ def test_11_refreshed_price_is_used_not_previous_stored_price():
         out = _detector(g).on_block(BLOCK, block_context=_ctx())
 
     assert rec.calls == [{P_V3}], "only the stale venue is selected for refresh"
-    assert rec.pins == [BLOCK]
+    assert rec.pins == [_pin()]
     assert len(out) == 1
     meta = out[0].metadata
     # the detector compares the USDC->WETH direction (normalized pair key);
@@ -508,7 +515,7 @@ def test_12_adapter_refreshed_price_is_used_not_previous_stored_price():
 
     # A is already verified at N — only the stale adapter pool is selected
     assert rec.calls == [{P_CURVE}]
-    assert rec.pins == [BLOCK]
+    assert rec.pins == [_pin()]
     assert len(out) == 1
     meta = out[0].metadata
     expected_sell = 1.0 / _rate_wei(2000.0)
@@ -528,3 +535,128 @@ def test_12_adapter_refreshed_price_is_used_not_previous_stored_price():
         assert e.state_source == "onchain:curve:block_log"
         new_spot = _rate_wei(2400.0) if e.token_in == WETH else 1.0 / _rate_wei(2400.0)
         assert e.exchange_rate == pytest.approx(new_spot, rel=1e-6)
+
+
+# ── DSS-WO-ENG-020-R4: exact block-hash-pinned reads ─────────────────────────
+# A FRESH stamp may only claim the context hash when the underlying read was
+# demonstrably served at that exact hash (EIP-1898 {"blockHash",
+# "requireCanonical": True}), not merely at the same height. web3.py 6.20.4
+# passes the dict identifier verbatim to eth_call (probed offline); a reorged
+# sibling at the same height, a pruned header, or an EIP-1898-incapable
+# provider fails the read, and the existing partial-failure paths mark the
+# pool UNCERTAIN (fail closed) instead of stamping the original hash.
+
+def test_13_native_multicall_receives_exact_block_hash_identifier():
+    """The native Multicall3 selected-set refresh must receive the context's
+    exact block-hash identifier — detector level and synchronizer level."""
+    g = _graph(_pool(P_V2, "uniswap_v2", rate_usd=2000.0, state_block=BLOCK,
+                     state_status="FRESH", state_block_hash=HASH_N),
+               _pool(P_V3, "uniswap_v3", rate_usd=2050.0, version=3,
+                     state_block=BLOCK - 1, state_status="FRESH",
+                     state_block_hash=OLD_HASH))
+    rec = _Recorder(done={P_V3})
+    with patch("block_information.multicall3_bulk_refresh", rec.multicall):
+        out = _detector(g).on_block(BLOCK, block_context=_ctx())
+    assert rec.calls == [{P_V3}]
+    assert rec.pins == [_pin()], "read pinned to the exact context hash"
+    assert rec.pins[0]["blockHash"] == HASH_N
+    assert rec.pins[0]["requireCanonical"] is True
+    assert len(out) == 1
+
+    # synchronizer level: refresh_by_addresses passes the same identifier
+    sync = ProtocolStateSynchronizer(MagicMock(), g, None)
+    rec2 = _Recorder(done={P_V3})
+    with patch("block_information.multicall3_bulk_refresh", rec2.multicall):
+        sync.refresh_by_addresses({P_V3}, _ctx())
+    assert rec2.pins == [_pin()]
+
+
+def test_14_adapter_refresh_receives_exact_block_hash_identifier():
+    """The adapter-batched refresh (registry.refresh_pools_batched →
+    multicall3_bulk_refresh_adapters) receives the same exact block-hash
+    identifier as the native path."""
+    g = _graph(_pool(P_V2, "uniswap_v2", rate_usd=2000.0, state_block=BLOCK,
+                     state_status="FRESH", state_block_hash=HASH_N),
+               _pool(P_CURVE, "curve", rate_usd=2050.0, spot_rate=True,
+                     state_block=BLOCK - 1, state_status="FRESH",
+                     state_block_hash=OLD_HASH))
+    rec = _Recorder(done={P_CURVE})
+    with patch("registry.refresh_pools_batched", rec.adapter):
+        out = _detector(g).on_block(BLOCK, block_context=_ctx())
+    assert rec.calls == [{P_CURVE}]
+    assert rec.pins == [_pin()], "adapter read pinned to the exact context hash"
+    assert rec.pins[0]["requireCanonical"] is True
+    assert len(out) == 1
+
+
+def test_15_hash_pinned_read_failures_never_claim_context_hash():
+    """A read that cannot be served at the exact context hash (reorged
+    sibling at the same height, pruned header, or EIP-1898-incapable
+    provider) must never be stamped FRESH with the original context hash:
+    the pool ends UNCERTAIN with cleared provenance and the comparison is
+    skipped — for the native Multicall3 path and the adapter path alike."""
+    amm = _pool(P_V2, "uniswap_v2", rate_usd=2000.0, state_block=BLOCK,
+                state_status="FRESH", state_block_hash=HASH_N)
+    stale = _pool(P_V3, "uniswap_v3", rate_usd=2050.0, version=3,
+                  state_block=BLOCK - 1, state_status="FRESH",
+                  state_block_hash=OLD_HASH)
+
+    # native: the provider rejects the hash-pinned aggregate3 batch
+    g = _graph(amm, stale)
+    rec = _Recorder(done=set(), raise_exc=ValueError(
+        "header not found — block hash is non-canonical at this height"))
+    with patch("block_information.multicall3_bulk_refresh", rec.multicall):
+        out = _detector(g).on_block(BLOCK, block_context=_ctx())
+    assert rec.pins == [_pin()], "the EXACT hash was requested and rejected"
+    assert out == []
+    for e in g.get_edges_for_pool(P_V3):
+        assert e.state_status == "UNCERTAIN"
+        assert e.state_block == 0
+        assert e.state_block_hash == ""
+        assert e.state_source == "multicall_error:ValueError"
+    # A's verified provenance is untouched by B's failed refresh
+    for e in g.get_edges_for_pool(P_V2):
+        assert e.state_status == "FRESH"
+        assert e.state_block_hash == HASH_N
+
+    # adapter: the same rejection in the adapter-batched path
+    g2 = _graph(amm, _pool(P_CURVE, "curve", rate_usd=2050.0, spot_rate=True,
+                           state_block=BLOCK - 1, state_status="FRESH",
+                           state_block_hash=OLD_HASH))
+    rec2 = _Recorder(done=set(), raise_exc=ValueError("header not found"))
+    with patch("registry.refresh_pools_batched", rec2.adapter):
+        out2 = _detector(g2).on_block(BLOCK, block_context=_ctx())
+    assert rec2.pins == [_pin()]
+    assert out2 == []
+    for e in g2.get_edges_for_pool(P_CURVE):
+        assert e.state_status == "UNCERTAIN"
+        assert e.state_block == 0
+        assert e.state_block_hash == ""
+        assert e.state_source == "refresh_error:ValueError"
+
+
+def test_16_hashless_context_keeps_height_pinned_identifier():
+    """A context without a block hash cannot claim hash verification: the
+    refresh keeps the legacy height-pinned int identifier (discovery-event
+    path), values are refreshed and stamped at the number — but NO hash
+    provenance is stamped, and the detector's gate still excludes the
+    comparison."""
+    g = _graph(_pool(P_V2, "uniswap_v2", rate_usd=2000.0, state_block=BLOCK - 1,
+                     state_status="FRESH", state_block_hash=OLD_HASH),
+               _pool(P_V3, "uniswap_v3", rate_usd=2050.0, version=3,
+                     state_block=BLOCK - 1, state_status="FRESH",
+                     state_block_hash=OLD_HASH))
+    sync = ProtocolStateSynchronizer(MagicMock(), g, None)
+    rec = _Recorder(done={P_V2, P_V3})
+    with patch("block_information.multicall3_bulk_refresh", rec.multicall):
+        refreshed = sync.refresh_by_addresses({P_V2, P_V3}, _ctx(block_hash=""))
+    assert rec.pins == [BLOCK], "legacy height-pinned identifier without a hash"
+    assert refreshed == {P_V2, P_V3}
+    for e in g.get_edges_for_pool(P_V2):
+        assert e.state_status == "FRESH"
+        assert e.state_block == BLOCK
+        assert e.state_block_hash == "", "no hash may be claimed without one"
+    # the detector gate keeps excluding hash-less comparisons entirely
+    rec2 = _Recorder(done={P_V2, P_V3})
+    with patch("block_information.multicall3_bulk_refresh", rec2.multicall):
+        assert _detector(g).on_block(BLOCK, block_context=_ctx(block_hash="")) == []

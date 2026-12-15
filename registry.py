@@ -531,7 +531,7 @@ def refresh_pools_batched(
     cache: PoolCache | None,
     addresses: set[str],
     *,
-    block_identifier: int | None = None,
+    block_identifier: int | dict | None = None,
 ) -> tuple[set[str], set[str]]:
     """Refresh non-V2/V3 pools (Curve, Balancer, SyncSwap, Aerodrome, ...) in
     as few Multicall3 requests as possible, instead of one eth_call sequence
@@ -545,6 +545,12 @@ def refresh_pools_batched(
     latest-state read (the sequential fallback, or a batch with no supplied
     block) — callers must keep the refreshed values but mark their provenance
     UNCERTAIN / unverified instead of attaching a false block/hash stamp.
+
+    DSS-WO-ENG-020-R4: ``block_identifier`` may be an EIP-1898 exact-hash
+    dict ``{"blockHash": ..., "requireCanonical": True}`` (web3.py passes it
+    verbatim to eth_call — the read is served from, or fails closed against,
+    exactly that hash) or a height int; any type of supplied block counts as
+    pinned, ``None`` stays latest-state.
 
     This is the "curve/balancer/other adapters should build the calls
     instead" fast path — see ProtocolAdapter.build_refresh_calls() /

@@ -245,6 +245,29 @@ class BlockInformationCollector:
         return contexts
 
 
+def _block_pinned_identifier(ctx: "BlockContext | None") -> int | dict | None:
+    """DSS-WO-ENG-020-R4: eth_call block identifier for a state refresh.
+
+    With a context block hash this returns the EIP-1898 exact-hash identifier
+    ``{"blockHash": <hash>, "requireCanonical": True}``. web3.py (6.x, probed
+    offline) passes such a dict verbatim as the second eth_call RPC parameter,
+    so the read is served from — or rejected against — exactly the context
+    block: a reorged sibling at the same height, a pruned header, or a
+    provider that cannot serve hash-addressed calls FAILS the read, and the
+    existing exception paths mark the pool UNCERTAIN (fail closed). Only then
+    may ``_stamp`` claim the context hash as the provenance of the state
+    actually read. Without a hash the legacy height-pinned int identifier is
+    kept (number-only — no hash may be stamped); ``None`` means latest-state
+    (no context at all — callers must never stamp FRESH for it).
+    """
+    if ctx is None:
+        return None
+    read_hash = (ctx.block_hash or "").lower()
+    if read_hash:
+        return {"blockHash": read_hash, "requireCanonical": True}
+    return int(ctx.number)
+
+
 class ProtocolStateSynchronizer:
     """Refresh touched pools using protocol-specific state readers."""
 
@@ -268,6 +291,11 @@ class ProtocolStateSynchronizer:
         stamped on refreshed edges identify the state actually read — not
         merely the event that triggered the read. A read that cannot be served
         at that block fails and the pool is stamped UNCERTAIN (never FRESH).
+        DSS-WO-ENG-020-R4: when the context carries the block hash the batch
+        is pinned to the EXACT hash via EIP-1898 (``{"blockHash", ...
+        "requireCanonical": True}``) instead of the height, so a reorged
+        sibling at the same height or a pruned header fails closed rather
+        than being stamped with the original context hash.
         """
         refreshed: set[str] = set()
         v2v3: set[str] = set()
@@ -281,11 +309,14 @@ class ProtocolStateSynchronizer:
 
         read_number = int(ctx.number)
         read_hash = ctx.block_hash or ""
+        # DSS-WO-ENG-020-R4: hash-pinned EIP-1898 reads when the context
+        # carries the block hash — see _block_pinned_identifier.
+        read_pin = _block_pinned_identifier(ctx)
         multicall_exc: Exception | None = None
         done: set[str] = set()
         if v2v3:
             try:
-                done = self._refresh_multicall3(v2v3, block_identifier=read_number) or set()
+                done = self._refresh_multicall3(v2v3, block_identifier=read_pin) or set()
                 refreshed.update(done)
             except Exception as exc:
                 multicall_exc = exc
@@ -306,7 +337,7 @@ class ProtocolStateSynchronizer:
             try:
                 from registry import refresh_pools_batched
                 pinned, unpinned = refresh_pools_batched(self.w3, self.graph, self.cache, other,
-                                                         block_identifier=read_number)
+                                                         block_identifier=read_pin)
                 refreshed.update(pinned)
                 for address in other - pinned - unpinned:
                     self._mark_uncertain(address, "adapter_refresh_incomplete")
@@ -337,6 +368,12 @@ class ProtocolStateSynchronizer:
 
         This is used for explicit discovery events, where the pool is known but
         the event was not emitted in the current block.
+
+        DSS-WO-ENG-020-R4: with a context that carries the block hash, reads
+        are pinned to the exact hash via EIP-1898 (fail closed on a reorged
+        sibling or a provider that cannot serve hash-addressed calls); a
+        hash-less context keeps the legacy height-pinned int read and never
+        stamps a hash.
         """
         refreshed: set[str] = set()
         v2v3: set[str] = set()
@@ -350,11 +387,14 @@ class ProtocolStateSynchronizer:
         log.info("refresh_by_addresses: v2v3=%d other=%d", len(v2v3), len(other))
         read_number = int(ctx.number) if ctx is not None else None
         read_hash = (ctx.block_hash or "") if ctx is not None else ""
+        # DSS-WO-ENG-020-R4: hash-pinned EIP-1898 reads when the context
+        # carries the block hash — see _block_pinned_identifier.
+        read_pin = _block_pinned_identifier(ctx)
         multicall_exc: Exception | None = None
         done: set[str] = set()
         if v2v3:
             try:
-                done = self._refresh_multicall3(v2v3, block_identifier=read_number) or set()
+                done = self._refresh_multicall3(v2v3, block_identifier=read_pin) or set()
                 refreshed.update(done)
                 if read_number is None:
                     # MI-105-R1 WS-A: an unpinned latest-state read must not
@@ -377,7 +417,7 @@ class ProtocolStateSynchronizer:
             try:
                 from registry import refresh_pools_batched
                 pinned, unpinned = refresh_pools_batched(self.w3, self.graph, self.cache, other,
-                                                         block_identifier=read_number)
+                                                         block_identifier=read_pin)
                 refreshed.update(pinned)
                 for address in other - pinned - unpinned:
                     self._mark_uncertain(address, "adapter_refresh_incomplete")
@@ -424,12 +464,19 @@ class ProtocolStateSynchronizer:
         edges = self.graph._pool_index.get(address.lower(), [])
         return edges[0].protocol if edges else ""
 
-    def _refresh_multicall3(self, addresses: set[str], *, block_identifier: int | None = None) -> set[str]:
+    def _refresh_multicall3(self, addresses: set[str], *,
+                            block_identifier: int | dict | None = None) -> set[str]:
         """Refresh V2/V3 pools using Multicall3.
 
         Multicall3 is the canonical batch reader for V2/V3 pools.  It is not
         used for other protocols because their state shape is not reducible to
         the V2/V3 reserve ABI.
+
+        DSS-WO-ENG-020-R4: ``block_identifier`` may be a height int, an
+        EIP-1898 exact-hash dict ``{"blockHash": ..., "requireCanonical":
+        True}`` (passed verbatim by web3.py to eth_call), or ``None``
+        (latest-state — callers that stamp provenance MUST pass an explicit
+        block).
         """
         return multicall3_bulk_refresh(self.w3, self.graph, self.cache, addresses,
                                        block_identifier=block_identifier) or set()

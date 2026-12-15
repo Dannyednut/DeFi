@@ -201,7 +201,7 @@ def multicall3_bulk_refresh(
     pool_addrs: set[str],
     chunk_size: int = MULTICALL_CHUNK,
     *,
-    block_identifier: int | None = None,
+    block_identifier: int | dict | None = None,
 ) -> None:
     """
     Refresh reserves for all pools using Multicall3.aggregate3.
@@ -217,6 +217,14 @@ def multicall3_bulk_refresh(
     identify the state actually read, not merely the event that triggered the
     read. ``None`` keeps the legacy latest-state read (callers that stamp
     provenance MUST pass an explicit block).
+
+    DSS-WO-ENG-020-R4: the identifier may additionally be an EIP-1898
+    exact-hash dict ``{"blockHash": ..., "requireCanonical": True}``; web3.py
+    passes such a dict verbatim to eth_call, so the read is served from (or
+    rejected against) exactly that block hash — a reorged sibling at the same
+    height, a pruned header, or an EIP-1898-incapable provider fails the call
+    and the pool ends UNCERTAIN (fail closed) instead of being stamped with a
+    hash it was not read at.
     """
     if not pool_addrs:
         return
@@ -344,7 +352,7 @@ def multicall3_bulk_refresh_adapters(
     pool_adapter_pairs: list[tuple[Any, Any]],
     chunk_calls: int = MULTICALL_CHUNK,
     *,
-    block_identifier: int | None = None,
+    block_identifier: int | dict | None = None,
 ) -> dict[str, dict]:
     """Batch-refresh ANY protocol whose adapter implements
     ProtocolAdapter.build_refresh_calls()/decode_refresh_result() — Curve,
@@ -353,7 +361,11 @@ def multicall3_bulk_refresh_adapters(
     does for native V2/V3 pools.
 
     DSS-WO-MI-105 §2: ``block_identifier`` pins the batch's eth_calls to a
-    specific block (same semantics as multicall3_bulk_refresh).
+    specific block (same semantics as multicall3_bulk_refresh). Per
+    DSS-WO-ENG-020-R4 it may be an EIP-1898 exact-hash dict
+    ``{"blockHash": ..., "requireCanonical": True}`` — passed verbatim to
+    eth_call, failing closed on a reorged sibling or a provider without
+    hash-addressed read support.
 
     Previously these protocols were refreshed one pool at a time via
     individual adapter.load_pool() RPC round-trips (see

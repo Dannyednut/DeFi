@@ -123,7 +123,12 @@ class TestRefreshProvenance(unittest.TestCase):
         refreshed = sync.refresh(ctx)
 
         self.assertEqual(refreshed, {P1.lower()})
-        self.assertEqual(seen_blocks, [500])  # read pinned to the trigger block
+        # DSS-WO-ENG-020-R4: with a context block hash the read is pinned to
+        # the exact hash (EIP-1898) whose provenance is stamped below — not
+        # merely to the height.
+        self.assertEqual(
+            seen_blocks,
+            [{"blockHash": "0x" + "cd" * 32, "requireCanonical": True}])
         e = self.graph.get_edges_for_pool(P1)[0]
         self.assertEqual(e.state_status, "FRESH")
         self.assertEqual(e.state_block, 500)

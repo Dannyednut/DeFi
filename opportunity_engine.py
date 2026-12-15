@@ -162,7 +162,18 @@ class OpportunityEngine:
                     continue
                 if interval > 1 and block_number % interval != 0:
                     continue
-                found = detector.on_block(block_number, touched_pools=touched_pools) if detector.name == "cycles" else detector.on_block(block_number)
+                # DSS-WO-ENG-020-R2 §3: the cross-protocol detectors verify
+                # and refresh against the caller's canonical BlockContext —
+                # pass the existing context through; no separate header read.
+                # Only detectors that declare accepts_block_context get the
+                # keyword, so same-named stubs keep the previous shape.
+                if detector.name == "cycles":
+                    found = detector.on_block(block_number, touched_pools=touched_pools)
+                elif (detector.name in ("cross_proto", "stable_imbalance")
+                      and getattr(detector, "accepts_block_context", False)):
+                    found = detector.on_block(block_number, block_context=block_context)
+                else:
+                    found = detector.on_block(block_number)
                 finalize(found, detector.name)
                 invoked.append(name)
                 if name == "cycles":
@@ -185,7 +196,8 @@ class OpportunityEngine:
         try:
             found_scheduled, scheduled_pool_scope = self._scheduled_pass_opportunities(
                 block_number, touched_pools,
-                reactive_cycle_ok=reactive_cycle_ok, reactive_cross_ok=reactive_cross_ok)
+                reactive_cycle_ok=reactive_cycle_ok, reactive_cross_ok=reactive_cross_ok,
+                block_context=block_context)
             finalize(found_scheduled, None)
             # MI-105-R1 WS-D: the scheduled pass must not be omitted from the
             # invoked-detector evidence when it actually ran.
@@ -352,7 +364,8 @@ class OpportunityEngine:
 
     def _scheduled_pass_opportunities(self, block_number: int, touched_pools: set[str] | None,
                                       reactive_cycle_ok: bool | None = None,
-                                      reactive_cross_ok: bool | None = None) -> list[Opportunity]:
+                                      reactive_cross_ok: bool | None = None,
+                                      block_context=None) -> list[Opportunity]:
         """Bounded, INCREMENTAL scheduled search (R1 §3, R1A, R1A1) — or nothing.
 
         ``reactive_cycle_ok`` / ``reactive_cross_ok`` (R1A1 §3) carry whether
@@ -515,9 +528,10 @@ class OpportunityEngine:
                         try:
                             if anchor_stage_covered:
                                 found = detector.on_block(block_number, extra_pairs=universe.additional_pairs(),
-                                                          check_anchors=False)
+                                                          check_anchors=False, block_context=block_context)
                             else:
-                                found = detector.on_block(block_number, extra_pairs=universe.additional_pairs())
+                                found = detector.on_block(block_number, extra_pairs=universe.additional_pairs(),
+                                                          block_context=block_context)
                             self._tag_scheduled(found, reason)
                             self._last_scheduled_invoked.add(getattr(detector, "name", "") or "cross_proto")
                             out.extend(found or [])
@@ -622,10 +636,12 @@ class OpportunityEngine:
                             try:
                                 if check_anchors:
                                     found = detector.on_block(
-                                        block_number, extra_pairs=batch["additional_pairs"])
+                                        block_number, extra_pairs=batch["additional_pairs"],
+                                        block_context=block_context)
                                 else:
                                     found = detector.on_block(
-                                        block_number, extra_pairs=batch["additional_pairs"], check_anchors=False)
+                                        block_number, extra_pairs=batch["additional_pairs"], check_anchors=False,
+                                        block_context=block_context)
                                 self._tag_scheduled(found, batch["reason"])
                                 self._last_scheduled_invoked.add(getattr(detector, "name", "") or "cross_proto")
                                 out.extend(found or [])

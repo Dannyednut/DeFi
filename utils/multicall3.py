@@ -178,6 +178,48 @@ def _decode_liquidity(w3: Web3, pool_addr: str, data: bytes):
     return eth_abi_decode(["uint128"], data)
 
 
+def _aggregate3_call(w3: Web3, mc: Contract, calls: list[dict],
+                     block_identifier: int | dict | None) -> list:
+    """DSS-WO-ENG-020-R5: issue the pinned aggregate3 read at the REAL
+    eth_call boundary.
+
+    web3.py 6.20.4's ContractFunction.call() pre-validates its
+    ``block_identifier`` via parse_block_identifier() and REJECTS EIP-1898
+    dicts outright (BlockNumberOutofRange, before any RPC reaches the
+    provider). Its only accepted block-hash forms (hex string / bytes) are
+    silently RESOLVED TO A NUMBER through an extra eth_getBlockByHash call,
+    and the eth_call is then pinned by that number — which would re-introduce
+    exactly the reorg window DSS-WO-ENG-020 forbids (a different block at the
+    same height stamped with the context hash).
+
+    So the aggregate3 calldata is encoded through the same Multicall3
+    contract object (encode_call → selector 0x82ad56cb) and the read is
+    issued via w3.eth.call(), whose formatting/request path (probed offline
+    on 6.20.4) passes the EIP-1898 dict
+    ``{"blockHash": ..., "requireCanonical": True}`` verbatim into the
+    JSON-RPC eth_call parameters. A hash the provider cannot serve (reorged
+    sibling at the same height, pruned header, requireCanonical unsupported)
+    raises here → callers fail closed (pool UNCERTAIN, nothing stamped).
+    ``None`` keeps the legacy latest-state read; an int keeps the legacy
+    height-pinned wire form (0x-hex number, identical to
+    ContractFunction.call for positive numbers).
+
+    The result is decoded back into the same shape ContractFunction.call()
+    would return: an iterable of (success: bool, returnData: bytes) tuples.
+    """
+    tx = {
+        "to": Web3.to_checksum_address(MULTICALL3_ADDRESS),
+        "data": encode_call(mc, "aggregate3", [calls]),
+        "value": 0,  # aggregate3 is payable — production always reads with value=0
+    }
+    if block_identifier is not None:
+        raw = w3.eth.call(tx, block_identifier=block_identifier)
+    else:
+        raw = w3.eth.call(tx)
+    decoded = eth_abi_decode(["(bool,bytes)[]"], raw)
+    return list(decoded[0])
+
+
 # ── Pool type detection ───────────────────────────────────────────────────────
 
 def _is_v3(graph: "TokenGraph", pool_addr: str) -> bool:
@@ -201,7 +243,7 @@ def multicall3_bulk_refresh(
     pool_addrs: set[str],
     chunk_size: int = MULTICALL_CHUNK,
     *,
-    block_identifier: int | None = None,
+    block_identifier: int | dict | None = None,
 ) -> None:
     """
     Refresh reserves for all pools using Multicall3.aggregate3.
@@ -217,6 +259,19 @@ def multicall3_bulk_refresh(
     identify the state actually read, not merely the event that triggered the
     read. ``None`` keeps the legacy latest-state read (callers that stamp
     provenance MUST pass an explicit block).
+
+    DSS-WO-ENG-020-R4: the identifier may additionally be an EIP-1898
+    exact-hash dict ``{"blockHash": ..., "requireCanonical": True}``, so the
+    read is served from (or rejected against) exactly that block hash — a
+    reorged sibling at the same height, a pruned header, or an
+    EIP-1898-incapable provider fails the call and the pool ends UNCERTAIN
+    (fail closed) instead of being stamped with a hash it was not read at.
+    DSS-WO-ENG-020-R5: pinned reads are issued at the w3.eth.call boundary
+    via _aggregate3_call() — web3.py 6.20.4's ContractFunction.call()
+    pre-validation rejects EIP-1898 dicts (BlockNumberOutofRange before any
+    RPC) and silently resolves hash-string identifiers to a number, so the
+    sugar cannot transmit the exact-hash pin; w3.eth.call passes the dict
+    verbatim into the JSON-RPC eth_call parameters.
     """
     if not pool_addrs:
         return
@@ -274,13 +329,10 @@ def multicall3_bulk_refresh(
 
         try:
             # aggregate3 is payable — pass value=0 explicitly. The read is
-            # PINNED to block_identifier when provided (MI-105 §2): the
-            # stamped state provenance then matches the state actually read.
-            if block_identifier is not None:
-                results = mc.functions.aggregate3(calls).call(
-                    {"value": 0}, block_identifier=block_identifier)
-            else:
-                results = mc.functions.aggregate3(calls).call({"value": 0})
+            # PINNED to block_identifier when provided (MI-105 §2, EIP-1898
+            # exact-hash pinning per DSS-WO-ENG-020-R4/R5): the stamped state
+            # provenance then matches the state actually read.
+            results = _aggregate3_call(w3, mc, calls, block_identifier)
         except Exception as e:
             log.warning(f"Multicall3 chunk {chunk_start}–{chunk_start + chunk_size} "
                         f"failed entirely: {e}. Skipping chunk.")
@@ -344,7 +396,7 @@ def multicall3_bulk_refresh_adapters(
     pool_adapter_pairs: list[tuple[Any, Any]],
     chunk_calls: int = MULTICALL_CHUNK,
     *,
-    block_identifier: int | None = None,
+    block_identifier: int | dict | None = None,
 ) -> dict[str, dict]:
     """Batch-refresh ANY protocol whose adapter implements
     ProtocolAdapter.build_refresh_calls()/decode_refresh_result() — Curve,
@@ -353,7 +405,14 @@ def multicall3_bulk_refresh_adapters(
     does for native V2/V3 pools.
 
     DSS-WO-MI-105 §2: ``block_identifier`` pins the batch's eth_calls to a
-    specific block (same semantics as multicall3_bulk_refresh).
+    specific block (same semantics as multicall3_bulk_refresh). Per
+    DSS-WO-ENG-020-R4/R5 it may be an EIP-1898 exact-hash dict
+    ``{"blockHash": ..., "requireCanonical": True}`` — issued at the
+    w3.eth.call boundary via _aggregate3_call() and passed verbatim into the
+    JSON-RPC eth_call parameters, failing closed on a reorged sibling, a
+    pruned header, or a provider without hash-addressed read support
+    (ContractFunction.call itself cannot transmit EIP-1898 dicts on
+    web3.py 6.20.4).
 
     Previously these protocols were refreshed one pool at a time via
     individual adapter.load_pool() RPC round-trips (see
@@ -405,13 +464,10 @@ def multicall3_bulk_refresh_adapters(
             continue
 
         try:
-            # MI-105 §2: pin the adapter batch to the same block the
-            # synchronizer will stamp as state provenance.
-            if block_identifier is not None:
-                results = mc.functions.aggregate3(calls).call(
-                    {"value": 0}, block_identifier=block_identifier)
-            else:
-                results = mc.functions.aggregate3(calls).call({"value": 0})
+            # MI-105 §2 + DSS-WO-ENG-020-R4/R5: pin the adapter batch to the
+            # same block (exact hash via EIP-1898) the synchronizer will
+            # stamp as state provenance — same boundary as the native path.
+            results = _aggregate3_call(w3, mc, calls, block_identifier)
         except Exception as e:
             log.warning(f"Adapter multicall batch of {len(calls)} calls ({len(spans)} pools) "
                         f"failed entirely: {e}. Skipping batch.")

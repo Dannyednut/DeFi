@@ -185,10 +185,24 @@ class TestPairSelection(unittest.TestCase):
         self.assertEqual(len(anchor_venues), 1, "one seed venue per anchor pair")
         self.assertIn(P1, seeds, "additional ranked pairs still seeded")
         # CrossProtocol still checks anchor pairs when given extra pairs
+        # (DSS-WO-ENG-020-R2: with every selected venue already verified
+        # against the supplied BlockContext the detector issues no refresh
+        # and StubW3 never performs RPC; the pair lookups still happen).
+        from dataclasses import replace as dc_replace
+        from block_information import BlockContext
+        block_hash = "0x" + "ab" * 32
+        for pool in (P2, P3):
+            self.graph.upsert_pool_edges([
+                dc_replace(e, state_block=100, state_block_hash=block_hash,
+                           state_status="FRESH")
+                for e in self.graph.get_edges_for_pool(pool)])
+        ctx = BlockContext(chain_id=1, number=100, block_hash=block_hash,
+                           parent_hash="", timestamp=0)
         detector = CrossProtocolDetector(StubW3(), self.graph, None, None, 1)
         with mock.patch.object(self.graph, "all_edges_for_pair",
                                wraps=self.graph.all_edges_for_pair) as spy:
-            detector.on_block(100, extra_pairs=self.universe.additional_pairs())
+            detector.on_block(100, extra_pairs=self.universe.additional_pairs(),
+                              block_context=ctx)
             called = {tuple(sorted((c.args[0].lower(), c.args[1].lower())))
                       for c in spy.call_args_list}
         self.assertIn(normalize_pair(WETH, USDC), called)

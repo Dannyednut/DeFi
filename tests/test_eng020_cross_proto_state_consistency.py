@@ -36,10 +36,19 @@ from config import get_chain
 from detectors.protocol_opportunities import (
     CrossProtocolDetector, StableImbalanceDetector, _verified_in_context,
 )
+from eth_abi import decode as eth_abi_decode
+from eth_abi import encode as eth_abi_encode
 from graph import PoolEdge, TokenGraph
 from protocols.base import ProtocolAdapter
 from registry import PoolRef
-from utils.multicall3 import MULTICALL3_ADDRESS, multicall3_bulk_refresh_adapters
+from utils.multicall3 import (
+    MULTICALL3_ADDRESS,
+    _aggregate3_call,
+    _encode_get_reserves,
+    _encode_slot0,
+    _get_multicall3,
+    multicall3_bulk_refresh_adapters,
+)
 from web3 import Web3 as _RealWeb3
 from web3.providers.base import BaseProvider
 
@@ -785,7 +794,14 @@ class _StubBatchAdapter(ProtocolAdapter):
                  "allowFailure": True, "callData": self._call_data}]
 
     def decode_refresh_result(self, pool, raw_results):
-        return None
+        # R6: real decode of the (bool, bytes) tuples the refresh delivers —
+        # a failed/empty batch stays None (fail closed), a successful one
+        # yields the decoded reserves.
+        if not raw_results or not all(ok for ok, _data in raw_results):
+            return None
+        r0, r1, _ts = eth_abi_decode(
+            ["uint112", "uint112", "uint32"], raw_results[0][1])
+        return {"reserves_wei": (int(r0), int(r1))}
 
 
 def test_17_native_multicall_eth_call_carries_exact_block_hash():
@@ -826,3 +842,119 @@ def test_18_adapter_refresh_eth_call_carries_exact_block_hash():
     _assert_aggregate3_eth_call(recorder, HASH_N)
     # same empty aggregate3 result → no decoded state → nothing reported
     assert out == {}
+
+
+# ── DSS-WO-ENG-020-R6: non-empty aggregate3 response decoding through _aggregate3_call ──
+# R5 proved the wire-level EIP-1898 transmission (tests 17/18) with an EMPTY
+# aggregate3 payload. R6 proves the DECODE half: a valid non-empty response —
+# built with the real eth_abi encoder, realistic getReserves data plus a
+# failed (False, b"") element — round-trips through _aggregate3_call() as the
+# exact (bool, bytes) tuple sequence; the native refresh APPLIES the decoded
+# reserves to the graph and stamps FRESH provenance only after successful
+# application, at the requested context block+hash; a failed element fails
+# closed; and the adapter route decodes equivalently.
+
+# realistic getReserves returnData: 1 WETH against 2100 USDC-wei units,
+# blockTimestampLast = 1234 (rate 2100 USDC/WETH — distinct from the fixture's
+# initial 2000 rate so "applied" is distinguishable from "untouched").
+_RESERVES_DATA = eth_abi_encode(
+    ["uint112", "uint112", "uint32"],
+    [WETH_WEI, int(2100.0 * USDC_WEI), 1234],
+)
+# two calls (test-built order: [v2 getReserves, v3 slot0]) — one succeeds, one fails
+_NONEMPTY_AGG_RESULT = "0x" + eth_abi_encode(
+    ["(bool,bytes)[]"], [[(True, _RESERVES_DATA), (False, b"")]]).hex()
+# exactly one successful result (single-call batches: native test_20, adapter test_22)
+_NONEMPTY_AGG_RESULT_ONE = "0x" + eth_abi_encode(
+    ["(bool,bytes)[]"], [[(True, _RESERVES_DATA)]]).hex()
+# exactly one failed result (native fail-closed path: test_21)
+_FAILED_AGG_RESULT = "0x" + eth_abi_encode(
+    ["(bool,bytes)[]"], [[(False, b"")]]).hex()
+
+
+def test_19_aggregate3_call_decodes_nonempty_response_exactly():
+    """_aggregate3_call() must return the exact (bool, bytes) sequence of a
+    non-empty aggregate3 response — original return data preserved, failed
+    element kept as (False, b"") — through the REAL eth_abi decoder and the
+    recording provider, with the read pinned at the exact context hash."""
+    recorder = _JsonRpcRecorder(result_hex=_NONEMPTY_AGG_RESULT)
+    w3 = _RealWeb3(recorder)
+    mc = _get_multicall3(w3)
+    # order is fully test-controlled: [v2 getReserves, v3 slot0]
+    calls = [
+        {"target": _RealWeb3.to_checksum_address(P_V2),
+         "allowFailure": True,
+         "callData": _encode_get_reserves(w3, P_V2)},
+        {"target": _RealWeb3.to_checksum_address(P_V3),
+         "allowFailure": True,
+         "callData": _encode_slot0(w3, P_V3)},
+    ]
+    results = _aggregate3_call(w3, mc, calls, block_identifier=_pin())
+
+    assert results == [(True, _RESERVES_DATA), (False, b"")]
+    for _ok, data in results:
+        assert isinstance(data, bytes)
+    # the read went out pinned at the exact context hash (R5 wire contract)
+    _assert_aggregate3_eth_call(recorder, HASH_N)
+
+
+def test_20_native_refresh_applies_decoded_reserves_and_stamps_fresh():
+    """Native happy path: real ProtocolStateSynchronizer.refresh_by_addresses →
+    real multicall3_bulk_refresh → _aggregate3_call decodes the non-empty
+    response → reserves applied to the graph → FRESH stamped ONLY after
+    successful application, at the requested context block+hash. meta has
+    exactly one call, so the single successful result aligns deterministically."""
+    g = _graph(_pool(P_V2, "uniswap_v2", rate_usd=2000.0))
+    recorder = _JsonRpcRecorder(result_hex=_NONEMPTY_AGG_RESULT_ONE)
+    sync = ProtocolStateSynchronizer(_RealWeb3(recorder), g, None)
+    refreshed = sync.refresh_by_addresses({P_V2}, _ctx())
+
+    assert refreshed == {P_V2.lower()}
+    # 1. the exact EIP-1898 hash reached the provider
+    _assert_aggregate3_eth_call(recorder, HASH_N)
+    # 2+3. decoded and applied: reserves moved to the encoded 2100-rate pair
+    # (production maps reserve0 to the lexically smaller token side per edge)
+    r0, r1 = WETH_WEI, int(2100.0 * USDC_WEI)
+    for e in g.get_edges_for_pool(P_V2):
+        if e.token_in.lower() < e.token_out.lower():
+            expect_in, expect_out = r0, r1
+        else:
+            expect_in, expect_out = r1, r0
+        assert (e.reserve_in, e.reserve_out) == (expect_in, expect_out)
+        # 4+5. FRESH provenance stamped after the application, at the context
+        assert e.state_status == "FRESH"
+        assert e.state_block == BLOCK
+        assert e.state_block_hash == HASH_N
+        assert e.state_source == "onchain:uniswap_v2:block_log"
+
+
+def test_21_failed_aggregate3_element_fails_closed():
+    """A failed (False, b"") result inside a well-formed non-empty response is
+    NOT applied and NOT stamped — the pool stays UNCERTAIN (fail closed), the
+    wire request still carried the exact EIP-1898 hash."""
+    g = _graph(_pool(P_V2, "uniswap_v2", rate_usd=2000.0))
+    recorder = _JsonRpcRecorder(result_hex=_FAILED_AGG_RESULT)
+    sync = ProtocolStateSynchronizer(_RealWeb3(recorder), g, None)
+    refreshed = sync.refresh_by_addresses({P_V2}, _ctx())
+
+    assert refreshed == set()
+    _assert_aggregate3_eth_call(recorder, HASH_N)
+    for e in g.get_edges_for_pool(P_V2):
+        assert e.state_status == "UNCERTAIN"
+        assert e.state_block == 0
+        assert e.state_block_hash == ""
+        assert e.state_source == "multicall_incomplete"
+
+
+def test_22_adapter_refresh_decodes_nonempty_response():
+    """Adapter route through the same _aggregate3_call boundary: the decoded
+    (True, returnData) tuples reach the adapter's decode with returnData
+    preserved, and the decoded state is reported for the pool."""
+    recorder = _JsonRpcRecorder(result_hex=_NONEMPTY_AGG_RESULT_ONE)
+    w3 = _RealWeb3(recorder)
+    ref = PoolRef(P_CURVE, "curve", "curve", WETH, USDC, 0, {})
+    out = multicall3_bulk_refresh_adapters(
+        w3, [(ref, _StubBatchAdapter(w3))], block_identifier=_pin())
+
+    _assert_aggregate3_eth_call(recorder, HASH_N)
+    assert out == {P_CURVE.lower(): {"reserves_wei": (WETH_WEI, int(2100.0 * USDC_WEI))}}
